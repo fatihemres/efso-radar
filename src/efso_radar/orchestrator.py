@@ -9,8 +9,8 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from datetime import datetime
-from typing import NamedTuple, Optional
+from datetime import datetime, timedelta
+from typing import Callable, NamedTuple, Optional
 
 from efso_radar.ai.client import (
     AIEvaluationError,
@@ -45,7 +45,11 @@ from efso_radar.notifications.formatters import (
     format_telegram_sensitive_review,
     format_telegram_verification_hold,
 )
-from efso_radar.notifications.telegram import TelegramNotificationChannel
+from efso_radar.notifications.telegram import (
+    TelegramDispatchOutcome,
+    TelegramNotificationChannel,
+    sanitize_telegram_text,
+)
 from efso_radar.repositories.base import StateRepository
 from efso_radar.repositories.sqlite import SqliteStateRepository
 from efso_radar.sources.base import NewsSource
@@ -79,8 +83,10 @@ class RadarOrchestrator:
         source: Optional[NewsSource] = None,
         ai_engine: Optional[AIEditorialEngine] = None,
         notifier: Optional[NotificationChannel] = None,
+        clock: Optional[Callable[[], datetime]] = None,
     ):
         self.settings = settings
+        self._clock = clock
         if repository is not None:
             self.repository = repository
         elif settings.storage_mode in ("turso", "cloud"):
@@ -119,6 +125,13 @@ class RadarOrchestrator:
         self.ai_engine = ai_engine or GeminiEditorialEngine(settings, repository=self.repository)
         self.notifier = notifier or TelegramNotificationChannel(settings, repository=self.repository)
         self.deduper = DeduplicationEngine(self.repository)
+
+    def _current_time(self, base_now: datetime, base_monotonic: float) -> datetime:
+        """Return actual current time using injectable clock when supplied or elapsed monotonic offset."""
+        if self._clock is not None:
+            return self._clock()
+        elapsed = max(0.0, time.monotonic() - base_monotonic)
+        return base_now + timedelta(seconds=elapsed)
 
     def run_scan_only(
         self,
@@ -278,6 +291,29 @@ class RadarOrchestrator:
             logger.info("Digest dispatch returned preview record; external delivery not confirmed, preserving queue")
             return 0
 
+        dispatch_meta = (
+            getattr(self.notifier, "last_dispatch_result", None)
+            if isinstance(self.notifier, TelegramNotificationChannel)
+            else None
+        )
+        matching_meta = (
+            dispatch_meta
+            if (dispatch_meta is not None and dispatch_meta.record.notification_id == res.notification_id)
+            else None
+        )
+
+        if matching_meta is not None and matching_meta.outcome == TelegramDispatchOutcome.PREVIEW_ONLY:
+            logger.info("Digest dispatch outcome is PREVIEW_ONLY; preserving queue")
+            return 0
+
+        if matching_meta is not None and matching_meta.outcome == TelegramDispatchOutcome.DUPLICATE_ALREADY_SENT:
+            logger.info("Digest already confirmed delivered in outbox; reconciling queue without counting new dispatch")
+            self.repository.mark_digest_notifications_dispatched(
+                [q.notification_id for q in batch],
+                delivered_at=ref_now,
+            )
+            return 0
+
         # 3. Never mark queued records as dispatched unless an actual delivery was durably confirmed as SENT
         if res.status != DeliveryStatus.SENT:
             logger.warning(
@@ -287,12 +323,80 @@ class RadarOrchestrator:
             )
             return 0
 
+        if matching_meta is not None and not (
+            matching_meta.confirmed_new_delivery
+            and matching_meta.outcome == TelegramDispatchOutcome.CONFIRMED_SENT
+        ):
+            logger.warning(
+                "Digest dispatch not confirmed as new SENT delivery (outcome=%s); preserving queue",
+                matching_meta.outcome.value,
+            )
+            return 0
+
         # 4. Durably transition queued notifications to dispatched
         self.repository.mark_digest_notifications_dispatched(
             [q.notification_id for q in batch],
             delivered_at=ref_now,
         )
         return 1
+
+    @staticmethod
+    def _resolve_held_notification_category(held: NotificationRecord) -> TelegramNotificationCategory:
+        """Resolve notification category for a held notification without mutating persisted rows."""
+        if held.category is not None:
+            return held.category
+        channel_upper = (held.channel or "").strip().upper()
+        if channel_upper == "TELEGRAM_OPS":
+            return TelegramNotificationCategory.OPERATIONAL_HEALTH_REPORT
+        if channel_upper == "TELEGRAM_DIGEST":
+            return TelegramNotificationCategory.EDITORIAL_DIGEST
+        if channel_upper == "TELEGRAM_SENSITIVE_REVIEW":
+            return TelegramNotificationCategory.SENSITIVE_EDITORIAL_REVIEW
+        if channel_upper == "TELEGRAM_HOLD_VERIFICATION":
+            return TelegramNotificationCategory.HOLD_FOR_VERIFICATION
+        return TelegramNotificationCategory.VERIFIED_BREAKING
+
+    def _resolve_live_held_target(
+        self,
+        category: TelegramNotificationCategory,
+    ) -> tuple[bool, str, str]:
+        """Check live held-notification dispatch eligibility and resolve an authorized recipient pre-claim."""
+        if not (
+            isinstance(self.notifier, TelegramNotificationChannel)
+            or hasattr(self.notifier, "_dispatch_telegram")
+        ):
+            return False, "", "Notifier does not support live Telegram dispatch"
+
+        if hasattr(self.notifier, "resolve_live_dispatch_target"):
+            eligibility = self.notifier.resolve_live_dispatch_target(category)
+            return eligibility.eligible, eligibility.chat_id, eligibility.reason
+
+        if not self.settings.telegram_delivery_enabled:
+            return False, "", "TELEGRAM_DELIVERY_ENABLED is False"
+        token = (self.settings.telegram_bot_token or "").strip()
+        if not token:
+            return False, "", "TELEGRAM_BOT_TOKEN is not configured"
+        if self.settings.storage_mode in ("turso", "cloud") and self.repository is None:
+            return False, "", "Authoritative StateRepository is required in cloud storage mode"
+
+        expected_role = (
+            "ADMIN"
+            if category == TelegramNotificationCategory.OPERATIONAL_HEALTH_REPORT
+            else "PRIMARY_EDITOR"
+        )
+        recipients = [
+            r
+            for r in self.settings.get_recipients_for_category(category)
+            if r.get("role") == expected_role
+        ]
+        if not recipients:
+            return False, "", f"No authorized {expected_role} recipient configured or allowlisted"
+        target_chat = str(recipients[0]["chat_id"]).strip()
+        if not target_chat or not self.settings.is_chat_id_allowed(target_chat):
+            return False, "", "Resolved recipient is not allowlisted"
+        if self.settings.get_recipient_role(target_chat) != expected_role:
+            return False, "", f"Resolved recipient does not hold role {expected_role}"
+        return True, target_chat, ""
 
     @staticmethod
     def derive_effective_assessment(
@@ -498,7 +602,7 @@ class RadarOrchestrator:
         run_id: Optional[str] = None,
     ) -> RadarRunResult:
         start_time = time.monotonic()
-        run_now = now or utc_now()
+        run_now = now or (self._clock() if self._clock is not None else utc_now())
         now = run_now
         worker = worker_id or f"worker-{run_now.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
         active_run_id = run_id or f"run_{run_now.strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -567,15 +671,21 @@ class RadarOrchestrator:
             notifications_dispatched = 0
             if not scan_only:
                 if not dry_run:
-                    # Recover expired dispatch claims from any interrupted workers
-                    recovered = self.repository.recover_expired_dispatch_claims()
+                    # Recover expired dispatch claims to DELIVERY_UNCERTAIN (never blindly retryable FAILED)
+                    recovered = self.repository.recover_expired_dispatch_claims(
+                        now=self._current_time(run_now, start_time)
+                    )
                     if recovered > 0:
-                        logger.warning("Recovered %d orphaned/expired dispatch claims", recovered)
+                        logger.warning(
+                            "Recovered %d orphaned/expired dispatch claims to DELIVERY_UNCERTAIN",
+                            recovered,
+                        )
 
                     # Expire stale held notifications older than freshness window
                     try:
                         expired = self.repository.expire_stale_held_notifications(
-                            self.settings.max_quiet_hours_hold_age_hours, now=now
+                            self.settings.max_quiet_hours_hold_age_hours,
+                            now=self._current_time(run_now, start_time),
                         )
                     except TypeError:
                         expired = self.repository.expire_stale_held_notifications(
@@ -588,70 +698,272 @@ class RadarOrchestrator:
                             self.settings.max_quiet_hours_hold_age_hours,
                         )
 
-                if not self.settings.is_in_quiet_hours(now):
+                if not self.settings.is_in_quiet_hours(run_now):
                     try:
                         held_records = self.repository.get_held_notifications(
-                            max_age_hours=self.settings.max_quiet_hours_hold_age_hours, now=now
+                            max_age_hours=self.settings.max_quiet_hours_hold_age_hours, now=run_now
                         )
                     except TypeError:
                         held_records = self.repository.get_held_notifications(
                             max_age_hours=self.settings.max_quiet_hours_hold_age_hours
                         )
                     if held_records:
-                        logger.info("Found %d queued quiet-hours notifications to deliver", len(held_records))
+                        logger.info("Found %d queued quiet-hours notifications to evaluate for drain", len(held_records))
                         for held in held_records:
-                            if not dry_run:
-                                # Claim notification with lease before attempting external dispatch
-                                claimed = self.repository.claim_notification_for_dispatch(
-                                    notification_id=held.notification_id,
-                                    story_id=held.story_id,
-                                    kind=held.kind,
-                                    headline_tr=held.headline_tr,
-                                    score=held.score,
-                                    message_text=held.message_text,
-                                    worker_id=worker,
-                                    lease_seconds=180,
+                            if dry_run:
+                                logger.info(
+                                    "[DRY-RUN] Held quiet-hours alert %s preserved (0 HTTP, 0 dispatched)",
+                                    held.story_id,
                                 )
-                                if not claimed:
-                                    logger.info("Notification %s claimed by another worker; skipping", held.notification_id)
+                                continue
+
+                            held_cat = self._resolve_held_notification_category(held)
+                            eligible, target_chat_id, eligibility_reason = self._resolve_live_held_target(held_cat)
+                            if not eligible:
+                                logger.info(
+                                    "Preserving held notification %s without claim or dispatch (%s)",
+                                    held.notification_id,
+                                    eligibility_reason,
+                                )
+                                continue
+
+                            # Pre-claim check of authoritative recipient-scoped delivery outbox
+                            existing_delivery = self.repository.get_telegram_delivery(
+                                target_chat_id,
+                                held.notification_id,
+                            )
+                            if existing_delivery is not None:
+                                reconcile_now = self._current_time(run_now, start_time)
+                                if existing_delivery.status == DeliveryStatus.DELIVERY_UNCERTAIN:
+                                    logger.warning(
+                                        "Held notification %s has authoritative DELIVERY_UNCERTAIN record; preserving uncertainty without retry",
+                                        held.notification_id,
+                                    )
+                                    reconciled = self.repository.record_notification_failure(
+                                        held.notification_id,
+                                        existing_delivery.error_message
+                                        or "Authoritative delivery record is DELIVERY_UNCERTAIN",
+                                        status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                                        now=reconcile_now,
+                                        expected_status=DeliveryStatus.HELD_QUIET_HOURS,
+                                    )
+                                    if not reconciled:
+                                        logger.info(
+                                            "Skipped held DELIVERY_UNCERTAIN reconciliation for %s due to concurrent state change",
+                                            held.notification_id,
+                                        )
+                                    continue
+                                if existing_delivery.status == DeliveryStatus.SENT:
+                                    logger.info(
+                                        "Held notification %s already delivered in authoritative outbox; reconciling without resend",
+                                        held.notification_id,
+                                    )
+                                    reconciled = self.repository.mark_notification_delivered(
+                                        held.notification_id,
+                                        existing_delivery.sent_at or reconcile_now,
+                                        now=reconcile_now,
+                                        expected_status=DeliveryStatus.HELD_QUIET_HOURS,
+                                    )
+                                    if not reconciled:
+                                        logger.info(
+                                            "Skipped held SENT reconciliation for %s due to concurrent state change",
+                                            held.notification_id,
+                                        )
+                                    continue
+                                if existing_delivery.status == DeliveryStatus.DISPATCHING:
+                                    logger.info(
+                                        "Held notification %s has in-flight outbox claim; skipping without reclaim",
+                                        held.notification_id,
+                                    )
                                     continue
 
-                                # If real telegram channel configured, dispatch
-                                try:
-                                    if self.settings.telegram_bot_token:
-                                        target_editor = self.settings.telegram_primary_editor_chat_id or (self.settings.telegram_chat_id if not self.settings.telegram_delivery_enabled else "")
-                                        if not target_editor and self.settings.telegram_delivery_enabled:
-                                            logger.error("No PRIMARY_EDITOR chat ID configured to release held notification %s", held.notification_id)
-                                            continue
-                                        held_cat = held.category if held.category else TelegramNotificationCategory.VERIFIED_BREAKING
-                                        dispatch_res = self.notifier._dispatch_telegram(
-                                            held.notification_id,
-                                            held.story_id,
-                                            held.update_id,
-                                            None,
-                                            held.message_text,
-                                            now,
-                                            target_editor,
-                                            held_cat,
-                                            held.channel or "TELEGRAM",
-                                        ) if hasattr(self.notifier, "_dispatch_telegram") else held
-                                        if dispatch_res.status == DeliveryStatus.SENT:
-                                            self.repository.mark_notification_delivered(held.notification_id, now)
-                                            notifications_dispatched += 1
-                                        else:
-                                            self.repository.record_notification_failure(
-                                                held.notification_id,
-                                                dispatch_res.error_message or "Unknown dispatch failure",
-                                            )
-                                    else:
-                                        self.repository.mark_notification_delivered(held.notification_id, now)
-                                        notifications_dispatched += 1
-                                except Exception as exc:
-                                    logger.error("Failed delivering queued notification %s: %s", held.notification_id, exc)
-                                    self.repository.record_notification_failure(held.notification_id, str(exc))
+                            claim_now = self._current_time(run_now, start_time)
+                            # Claim notification with lease only after confirming dispatch eligibility
+                            claimed = self.repository.claim_notification_for_dispatch(
+                                notification_id=held.notification_id,
+                                story_id=held.story_id,
+                                kind=held.kind,
+                                headline_tr=held.headline_tr,
+                                score=held.score,
+                                message_text=held.message_text,
+                                worker_id=worker,
+                                lease_seconds=180,
+                                now=claim_now,
+                            )
+                            if not claimed:
+                                logger.info("Notification %s not claimable or held by another worker; skipping", held.notification_id)
+                                continue
+
+                            try:
+                                dispatch_res = self.notifier._dispatch_telegram(
+                                    held.notification_id,
+                                    held.story_id,
+                                    held.update_id,
+                                    None,
+                                    held.message_text,
+                                    claim_now,
+                                    target_chat_id,
+                                    held_cat,
+                                    held.channel or "TELEGRAM",
+                                )
+                            except Exception as exc:
+                                finalize_now = self._current_time(run_now, start_time)
+                                sanitized_err = sanitize_telegram_text(
+                                    str(exc),
+                                    self.settings.telegram_bot_token,
+                                )
+                                logger.error(
+                                    "Unexpected exception during held notification %s dispatch; latching DELIVERY_UNCERTAIN: %s",
+                                    held.notification_id,
+                                    sanitized_err,
+                                )
+                                self.repository.record_notification_failure(
+                                    held.notification_id,
+                                    f"Uncertain post-claim dispatch exception: {sanitized_err}",
+                                    status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                                    worker_id=worker,
+                                    now=finalize_now,
+                                )
+                                continue
+
+                            finalize_now = self._current_time(run_now, start_time)
+                            dispatch_meta = (
+                                getattr(self.notifier, "last_dispatch_result", None)
+                                if isinstance(self.notifier, TelegramNotificationChannel)
+                                else None
+                            )
+                            matching_meta = (
+                                dispatch_meta
+                                if (
+                                    dispatch_meta is not None
+                                    and dispatch_meta.record.notification_id == held.notification_id
+                                )
+                                else None
+                            )
+                            is_preview_res = bool(getattr(dispatch_res, "is_preview", False)) or (
+                                matching_meta is not None
+                                and matching_meta.outcome == TelegramDispatchOutcome.PREVIEW_ONLY
+                            )
+
+                            if is_preview_res:
+                                logger.info(
+                                    "Held notification %s returned preview-only result; restoring HELD_QUIET_HOURS",
+                                    held.notification_id,
+                                )
+                                restored = self.repository.record_notification_failure(
+                                    held.notification_id,
+                                    "Preview-only dispatch result; held queue preserved",
+                                    status=DeliveryStatus.HELD_QUIET_HOURS,
+                                    worker_id=worker,
+                                    now=finalize_now,
+                                )
+                                if not restored:
+                                    logger.warning(
+                                        "Skipped stale-owner HELD_QUIET_HOURS restore for %s (worker=%s); latching DELIVERY_UNCERTAIN",
+                                        held.notification_id,
+                                        worker,
+                                    )
+                                    self.repository.record_notification_failure(
+                                        held.notification_id,
+                                        "Lease expired before preview-only hold restoration; latching DELIVERY_UNCERTAIN",
+                                        status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                                        worker_id=worker,
+                                        now=finalize_now,
+                                    )
+                            elif (
+                                matching_meta is not None
+                                and matching_meta.outcome == TelegramDispatchOutcome.DUPLICATE_ALREADY_SENT
+                            ):
+                                marked_dup = self.repository.mark_notification_delivered(
+                                    held.notification_id,
+                                    finalize_now,
+                                    worker_id=worker,
+                                    now=finalize_now,
+                                )
+                                if not marked_dup:
+                                    logger.warning(
+                                        "Skipped stale-owner duplicate SENT reconciliation for %s (worker=%s); latching DELIVERY_UNCERTAIN",
+                                        held.notification_id,
+                                        worker,
+                                    )
+                                    self.repository.record_notification_failure(
+                                        held.notification_id,
+                                        "Lease expired before duplicate SENT reconciliation; latching DELIVERY_UNCERTAIN",
+                                        status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                                        worker_id=worker,
+                                        now=finalize_now,
+                                    )
+                            elif (
+                                dispatch_res.status == DeliveryStatus.SENT
+                                and (
+                                    matching_meta is None
+                                    or (
+                                        matching_meta.outcome == TelegramDispatchOutcome.CONFIRMED_SENT
+                                        and matching_meta.confirmed_new_delivery
+                                    )
+                                )
+                            ):
+                                marked = self.repository.mark_notification_delivered(
+                                    held.notification_id,
+                                    finalize_now,
+                                    worker_id=worker,
+                                    now=finalize_now,
+                                )
+                                if marked:
+                                    notifications_dispatched += 1
+                                else:
+                                    logger.warning(
+                                        "Skipped stale-owner SENT finalization for %s (worker=%s); latching DELIVERY_UNCERTAIN",
+                                        held.notification_id,
+                                        worker,
+                                    )
+                                    self.repository.record_notification_failure(
+                                        held.notification_id,
+                                        "Lease expired during dispatch before SENT confirmation; latching DELIVERY_UNCERTAIN",
+                                        status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                                        worker_id=worker,
+                                        now=finalize_now,
+                                    )
+                            elif (
+                                dispatch_res.status in (DeliveryStatus.DELIVERY_UNCERTAIN, DeliveryStatus.DISPATCHING)
+                                or (
+                                    matching_meta is not None
+                                    and matching_meta.outcome
+                                    in (
+                                        TelegramDispatchOutcome.DELIVERY_UNCERTAIN,
+                                        TelegramDispatchOutcome.BLOCKED_UNCERTAIN,
+                                        TelegramDispatchOutcome.BLOCKED_IN_FLIGHT,
+                                    )
+                                )
+                            ):
+                                self.repository.record_notification_failure(
+                                    held.notification_id,
+                                    dispatch_res.error_message or "Ambiguous delivery outcome",
+                                    status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                                    worker_id=worker,
+                                    now=finalize_now,
+                                )
                             else:
-                                logger.info("[DRY-RUN] Would deliver queued quiet-hours alert for %s", held.story_id)
-                                notifications_dispatched += 1
+                                recorded_fail = self.repository.record_notification_failure(
+                                    held.notification_id,
+                                    dispatch_res.error_message or "Unknown dispatch failure",
+                                    status=DeliveryStatus.FAILED,
+                                    worker_id=worker,
+                                    now=finalize_now,
+                                )
+                                if not recorded_fail:
+                                    logger.warning(
+                                        "Skipped stale-owner FAILED finalization for %s (worker=%s); latching DELIVERY_UNCERTAIN",
+                                        held.notification_id,
+                                        worker,
+                                    )
+                                    self.repository.record_notification_failure(
+                                        held.notification_id,
+                                        "Lease expired before FAILED finalization; latching DELIVERY_UNCERTAIN",
+                                        status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                                        worker_id=worker,
+                                        now=finalize_now,
+                                    )
 
             # 4. Ingestion: Fetch candidates from external news sources (interval-resilient freshness)
             articles, successes = self.source.fetch_candidates(now, max_age_hours=effective_age_hours)
@@ -913,6 +1225,7 @@ class RadarOrchestrator:
                     )
                 )
 
+                is_preview_record = False
                 if is_sensitive_review:
                     notif_suffix = update_id if update_id else story_id
                     record = NotificationRecord(
@@ -979,12 +1292,40 @@ class RadarOrchestrator:
                             record = self.notifier.send(effective_assessment, story_id, update_id=update_id, dry_run=dry_run, now=now)
                         except TypeError:
                             record = self.notifier.send(effective_assessment, story_id, dry_run=dry_run, now=now)
-                    if record.status in (DeliveryStatus.SENT, DeliveryStatus.HELD_QUIET_HOURS):
+
+                    dispatch_meta = (
+                        getattr(self.notifier, "last_dispatch_result", None)
+                        if isinstance(self.notifier, TelegramNotificationChannel)
+                        else None
+                    )
+                    matching_meta = (
+                        dispatch_meta
+                        if (dispatch_meta is not None and dispatch_meta.record.notification_id == record.notification_id)
+                        else None
+                    )
+                    is_preview_record = bool(getattr(record, "is_preview", False)) or (
+                        matching_meta is not None
+                        and matching_meta.outcome == TelegramDispatchOutcome.PREVIEW_ONLY
+                    )
+                    is_confirmed_new_send = (
+                        not dry_run
+                        and not is_preview_record
+                        and record.status == DeliveryStatus.SENT
+                        and (
+                            matching_meta is None
+                            or (
+                                matching_meta.confirmed_new_delivery
+                                and matching_meta.outcome == TelegramDispatchOutcome.CONFIRMED_SENT
+                            )
+                        )
+                    )
+                    if is_confirmed_new_send:
                         notifications_dispatched += 1
 
                 # 8. Record in state repository atomically
                 if not dry_run:
-                    self.repository.record_notification(record)
+                    if not is_preview_record:
+                        self.repository.record_notification(record)
                     self.repository.record_editorial_assessment(effective_assessment, story_id)
 
                     if effective_assessment.kind == EditorialKind.NEW:

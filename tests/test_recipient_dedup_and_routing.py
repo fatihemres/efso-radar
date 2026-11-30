@@ -27,6 +27,7 @@ import httpx
 from efso_radar.config import Settings
 from efso_radar.domain import (
     Article,
+    DeliveryStatus,
     EditorialAssessment,
     EditorialKind,
     StoryCategory,
@@ -36,6 +37,7 @@ from efso_radar.domain import (
 )
 from efso_radar.notifications.formatters import compute_stable_digest_identity
 from efso_radar.notifications.telegram import (
+    TelegramDispatchOutcome,
     TelegramNotificationChannel,
     deliver_one_shot_editorial_digest,
 )
@@ -411,6 +413,8 @@ class TestRecipientDedupAndRouting(unittest.TestCase):
 
         # 1. Send single editorial notification (dry-run)
         record = channel.send(assessment=asm, story_id="test_story", dry_run=True)
+        self.assertEqual(record.status.value, "SENT")
+        self.assertTrue(record.is_preview)
         # NotificationRecord doesn't hold chat_id directly, but let's check send_digest_batch
         record_batch = channel.send_digest_batch(
             assessments=[asm, asm, asm],
@@ -418,6 +422,7 @@ class TestRecipientDedupAndRouting(unittest.TestCase):
             dry_run=True,
         )
         self.assertEqual(record_batch.status.value, "SENT")
+        self.assertTrue(record_batch.is_preview)
 
     def test_12_editorial_routing_fails_closed_when_primary_editor_missing(self) -> None:
         """ADMIN must never become an implicit fallback when PRIMARY_EDITOR is missing or invalid."""
@@ -499,6 +504,89 @@ class TestRecipientDedupAndRouting(unittest.TestCase):
         self.assertFalse(live_res["attempt_made"])
         self.assertEqual(live_res["attempts_count"], 0)
         self.assertIn("does not exist", live_res["error"])
+
+    def test_14_primary_editor_only_routing_and_negative_role_allowlist_controls(self) -> None:
+        """PRIMARY_EDITOR-only live config succeeds for editorial delivery while wrong-role/unallowlisted fail closed."""
+        editor_only_settings = Settings(
+            telegram_bot_token=self.bot_token,
+            telegram_chat_id="",  # No ADMIN configured
+            telegram_primary_editor_chat_id=self.editor_chat_id,
+            telegram_allowed_chat_ids=[self.editor_chat_id, "555555555"],
+            telegram_delivery_enabled=True,
+            telegram_retry_backoff_base=0.0,
+        )
+        http_calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            http_calls.append(request)
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 800 + len(http_calls)}})
+
+        channel = TelegramNotificationChannel(
+            settings=editor_only_settings,
+            transport=httpx.MockTransport(handler),
+        )
+        assessments = build_final_three_assessments()
+
+        # 1. Editorial send() & send_digest_batch() succeed to PRIMARY_EDITOR without ADMIN ID
+        rec_send = channel.send(assessment=assessments[0], story_id="STORY-PE-14", dry_run=False)
+        self.assertEqual(rec_send.status, DeliveryStatus.SENT)
+        self.assertFalse(rec_send.is_preview)
+        self.assertEqual(channel.last_dispatch_result.outcome, TelegramDispatchOutcome.CONFIRMED_SENT)
+
+        rec_batch = channel.send_digest_batch(assessments=assessments, notification_id="DIGEST-PE-14", dry_run=False)
+        self.assertEqual(rec_batch.status, DeliveryStatus.SENT)
+        self.assertFalse(rec_batch.is_preview)
+        self.assertEqual(len(http_calls), 2)
+        for req in http_calls:
+            self.assertEqual(json.loads(req.content.decode("utf-8"))["chat_id"], self.editor_chat_id)
+
+        # 2. Negative role controls: OPERATIONAL_HEALTH_REPORT to PRIMARY_EDITOR or AUTHORIZED_RECIPIENT -> 0 HTTP
+        rec_ops_editor = channel.send(
+            assessment=None,
+            story_id="SYS-14A",
+            category=TelegramNotificationCategory.OPERATIONAL_HEALTH_REPORT,
+            target_chat_id=self.editor_chat_id,
+            dry_run=False,
+        )
+        self.assertEqual(rec_ops_editor.status, DeliveryStatus.FAILED)
+        self.assertEqual(channel.last_dispatch_result.outcome, TelegramDispatchOutcome.FAILED_PRE_DISPATCH)
+
+        rec_ops_auth = channel.send(
+            assessment=None,
+            story_id="SYS-14B",
+            category=TelegramNotificationCategory.OPERATIONAL_HEALTH_REPORT,
+            target_chat_id="555555555",
+            dry_run=False,
+        )
+        self.assertEqual(rec_ops_auth.status, DeliveryStatus.FAILED)
+
+        # 3. Negative allowlist / role controls for editorial: AUTHORIZED_RECIPIENT, unallowlisted, and ADMIN
+        rec_ed_auth = channel.send(
+            assessment=assessments[0],
+            story_id="STORY-14C",
+            target_chat_id="555555555",
+            dry_run=False,
+        )
+        self.assertEqual(rec_ed_auth.status, DeliveryStatus.FAILED)
+
+        rec_ed_unallowlisted = channel.send(
+            assessment=assessments[0],
+            story_id="STORY-14D",
+            target_chat_id="999999999",
+            dry_run=False,
+        )
+        self.assertEqual(rec_ed_unallowlisted.status, DeliveryStatus.FAILED)
+
+        live_both = self.settings.model_copy(update={"telegram_delivery_enabled": True})
+        channel_both = TelegramNotificationChannel(settings=live_both, transport=httpx.MockTransport(handler))
+        rec_ed_admin = channel_both.send(
+            assessment=assessments[0],
+            story_id="STORY-14E",
+            target_chat_id=self.admin_chat_id,
+            dry_run=False,
+        )
+        self.assertEqual(rec_ed_admin.status, DeliveryStatus.FAILED)
+        self.assertEqual(len(http_calls), 2)
 
 
 if __name__ == "__main__":

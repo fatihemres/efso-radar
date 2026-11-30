@@ -54,6 +54,12 @@ logger = logging.getLogger("efso-radar.repository.sqlite")
 # Module-private token for explicit synthetic test fixture ownership
 _FIXTURE_OWNERSHIP_TOKEN = object()
 
+_CLAIMABLE_NOTIFICATION_STATUSES = (
+    DeliveryStatus.PENDING.value,
+    DeliveryStatus.HELD_QUIET_HOURS.value,
+    DeliveryStatus.FAILED.value,
+)
+
 
 class SqliteStateRepository(StateRepository):
     """SQLite-based persistent state storage."""
@@ -571,10 +577,14 @@ class SqliteStateRepository(StateRepository):
         message_text: str,
         worker_id: str,
         lease_seconds: int = 300,
+        now: Optional[datetime] = None,
     ) -> bool:
-        now = utc_now()
-        now_iso = now.isoformat()
-        lease_exp = (now + timedelta(seconds=lease_seconds)).isoformat()
+        if not worker_id or not str(worker_id).strip():
+            return False
+
+        ref_now = now or utc_now()
+        now_iso = ref_now.isoformat()
+        lease_exp = (ref_now + timedelta(seconds=lease_seconds)).isoformat()
 
         with self._connection() as conn:
             cursor = conn.execute(
@@ -587,57 +597,63 @@ class SqliteStateRepository(StateRepository):
             )
             row = cursor.fetchone()
 
-            if row:
-                if row["status"] == DeliveryStatus.SENT.value:
-                    return False
-                # If currently claimed by another active worker, cannot claim
-                if (
-                    row["status"] == DeliveryStatus.DISPATCHING.value
-                    and row["lease_expires_at"]
-                    and row["lease_expires_at"] > now_iso
-                    and row["lease_worker_id"] != worker_id
-                ):
-                    return False
+            if row and row["status"] not in _CLAIMABLE_NOTIFICATION_STATUSES:
+                return False
 
-                conn.execute(
-                    """
-                    UPDATE notifications
-                    SET status = ?, lease_worker_id = ?, lease_expires_at = ?
-                    WHERE notification_id = ?
-                    """,
-                    (DeliveryStatus.DISPATCHING.value, worker_id, lease_exp, notification_id),
-                )
-            else:
-                conn.execute(
-                    """
-                    INSERT INTO notifications
-                    (notification_id, story_id, kind, channel, sent_at, status,
-                     message_text, headline_tr, score, lease_worker_id, lease_expires_at)
-                    VALUES (?, ?, ?, 'TELEGRAM', ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        notification_id,
-                        story_id,
-                        kind.value,
-                        now_iso,
-                        DeliveryStatus.DISPATCHING.value,
-                        message_text,
-                        headline_tr,
-                        score,
-                        worker_id,
-                        lease_exp,
-                    ),
-                )
-            return True
+            cursor = conn.execute(
+                """
+                INSERT INTO notifications
+                (notification_id, story_id, kind, channel, sent_at, status,
+                 message_text, headline_tr, score, lease_worker_id, lease_expires_at)
+                VALUES (?, ?, ?, 'TELEGRAM', ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(notification_id) DO UPDATE SET
+                    status = ?,
+                    lease_worker_id = excluded.lease_worker_id,
+                    lease_expires_at = excluded.lease_expires_at
+                WHERE notifications.status IN ('PENDING', 'HELD_QUIET_HOURS', 'FAILED')
+                """,
+                (
+                    notification_id,
+                    story_id,
+                    kind.value,
+                    now_iso,
+                    DeliveryStatus.DISPATCHING.value,
+                    message_text,
+                    headline_tr,
+                    score,
+                    worker_id,
+                    lease_exp,
+                    DeliveryStatus.DISPATCHING.value,
+                ),
+            )
+            return cursor.rowcount > 0
 
     def record_notification(self, record: NotificationRecord) -> None:
+        if getattr(record, "is_preview", False):
+            logger.debug("Skipping durable persistence for preview notification %s", record.notification_id)
+            return
+
+        delivered_iso = record.sent_at.isoformat() if record.status == DeliveryStatus.SENT else None
         with self._connection() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO notifications
-                (notification_id, story_id, update_id, kind, channel, sent_at, status,
+                INSERT INTO notifications
+                (notification_id, story_id, update_id, kind, channel, sent_at, delivered_at, status,
                  message_text, headline_tr, score, error_message)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(notification_id) DO UPDATE SET
+                    story_id = excluded.story_id,
+                    update_id = excluded.update_id,
+                    kind = excluded.kind,
+                    channel = excluded.channel,
+                    sent_at = excluded.sent_at,
+                    delivered_at = COALESCE(notifications.delivered_at, excluded.delivered_at),
+                    status = excluded.status,
+                    message_text = excluded.message_text,
+                    headline_tr = excluded.headline_tr,
+                    score = excluded.score,
+                    error_message = excluded.error_message
+                WHERE notifications.status NOT IN ('SENT', 'DELIVERY_UNCERTAIN', 'DISPATCHING')
                 """,
                 (
                     record.notification_id,
@@ -646,6 +662,7 @@ class SqliteStateRepository(StateRepository):
                     record.kind.value,
                     record.channel,
                     record.sent_at.isoformat(),
+                    delivered_iso,
                     record.status.value,
                     record.message_text,
                     record.headline_tr,
@@ -654,33 +671,142 @@ class SqliteStateRepository(StateRepository):
                 ),
             )
 
-    def mark_notification_delivered(self, notification_id: str, delivered_at: datetime) -> None:
+    def mark_notification_delivered(
+        self,
+        notification_id: str,
+        delivered_at: datetime,
+        worker_id: Optional[str] = None,
+        now: Optional[datetime] = None,
+        expected_status: Optional[DeliveryStatus] = None,
+    ) -> bool:
+        now_iso = (now or utc_now()).isoformat()
         with self._connection() as conn:
-            conn.execute(
-                """
-                UPDATE notifications
-                SET status = ?, delivered_at = ?, lease_worker_id = NULL,
-                    lease_expires_at = NULL, error_message = NULL
-                WHERE notification_id = ?
-                """,
-                (DeliveryStatus.SENT.value, delivered_at.isoformat(), notification_id),
-            )
+            if worker_id is not None:
+                owner = str(worker_id).strip()
+                if not owner:
+                    return False
+                if expected_status is not None and expected_status != DeliveryStatus.DISPATCHING:
+                    return False
+                cursor = conn.execute(
+                    """
+                    UPDATE notifications
+                    SET status = ?, delivered_at = ?, lease_worker_id = NULL,
+                        lease_expires_at = NULL, error_message = NULL
+                    WHERE notification_id = ?
+                      AND status = ?
+                      AND lease_worker_id = ?
+                      AND lease_expires_at IS NOT NULL
+                      AND lease_expires_at > ?
+                    """,
+                    (
+                        DeliveryStatus.SENT.value,
+                        delivered_at.isoformat(),
+                        notification_id,
+                        DeliveryStatus.DISPATCHING.value,
+                        owner,
+                        now_iso,
+                    ),
+                )
+            else:
+                if expected_status is not None:
+                    if expected_status.value not in _CLAIMABLE_NOTIFICATION_STATUSES:
+                        return False
+                    allowed_statuses = (expected_status.value,)
+                else:
+                    allowed_statuses = _CLAIMABLE_NOTIFICATION_STATUSES
+                placeholders = ", ".join("?" for _ in allowed_statuses)
+                cursor = conn.execute(
+                    f"""
+                    UPDATE notifications
+                    SET status = ?, delivered_at = ?, lease_worker_id = NULL,
+                        lease_expires_at = NULL, error_message = NULL
+                    WHERE notification_id = ?
+                      AND status IN ({placeholders})
+                      AND lease_worker_id IS NULL
+                      AND lease_expires_at IS NULL
+                    """,
+                    (DeliveryStatus.SENT.value, delivered_at.isoformat(), notification_id, *allowed_statuses),
+                )
+            return cursor.rowcount > 0
 
     def record_notification_failure(
         self,
         notification_id: str,
         error_message: str,
         status: DeliveryStatus = DeliveryStatus.FAILED,
-    ) -> None:
+        worker_id: Optional[str] = None,
+        now: Optional[datetime] = None,
+        expected_status: Optional[DeliveryStatus] = None,
+    ) -> bool:
+        if status == DeliveryStatus.SENT:
+            raise ValueError("Use mark_notification_delivered() to record confirmed SENT delivery.")
+
+        now_iso = (now or utc_now()).isoformat()
         with self._connection() as conn:
-            conn.execute(
-                """
-                UPDATE notifications
-                SET status = ?, lease_worker_id = NULL, lease_expires_at = NULL, error_message = ?
-                WHERE notification_id = ?
-                """,
-                (status.value, error_message, notification_id),
-            )
+            if worker_id is not None:
+                owner = str(worker_id).strip()
+                if not owner:
+                    return False
+                if expected_status is not None and expected_status != DeliveryStatus.DISPATCHING:
+                    return False
+                if status == DeliveryStatus.DELIVERY_UNCERTAIN:
+                    cursor = conn.execute(
+                        """
+                        UPDATE notifications
+                        SET status = ?, lease_worker_id = NULL, lease_expires_at = NULL, error_message = ?
+                        WHERE notification_id = ?
+                          AND status = ?
+                          AND lease_worker_id = ?
+                          AND lease_expires_at IS NOT NULL
+                        """,
+                        (
+                            status.value,
+                            error_message,
+                            notification_id,
+                            DeliveryStatus.DISPATCHING.value,
+                            owner,
+                        ),
+                    )
+                else:
+                    cursor = conn.execute(
+                        """
+                        UPDATE notifications
+                        SET status = ?, lease_worker_id = NULL, lease_expires_at = NULL, error_message = ?
+                        WHERE notification_id = ?
+                          AND status = ?
+                          AND lease_worker_id = ?
+                          AND lease_expires_at IS NOT NULL
+                          AND lease_expires_at > ?
+                        """,
+                        (
+                            status.value,
+                            error_message,
+                            notification_id,
+                            DeliveryStatus.DISPATCHING.value,
+                            owner,
+                            now_iso,
+                        ),
+                    )
+            else:
+                if expected_status is not None:
+                    if expected_status.value not in _CLAIMABLE_NOTIFICATION_STATUSES:
+                        return False
+                    allowed_statuses = (expected_status.value,)
+                else:
+                    allowed_statuses = _CLAIMABLE_NOTIFICATION_STATUSES
+                placeholders = ", ".join("?" for _ in allowed_statuses)
+                cursor = conn.execute(
+                    f"""
+                    UPDATE notifications
+                    SET status = ?, lease_worker_id = NULL, lease_expires_at = NULL, error_message = ?
+                    WHERE notification_id = ?
+                      AND status IN ({placeholders})
+                      AND lease_worker_id IS NULL
+                      AND lease_expires_at IS NULL
+                    """,
+                    (status.value, error_message, notification_id, *allowed_statuses),
+                )
+            return cursor.rowcount > 0
 
     def get_held_notifications(
         self, max_age_hours: Optional[int] = None, now: Optional[datetime] = None
@@ -743,17 +869,21 @@ class SqliteStateRepository(StateRepository):
             )
             return cursor.rowcount
 
-    def recover_expired_dispatch_claims(self) -> int:
-        now_iso = utc_now().isoformat()
+    def recover_expired_dispatch_claims(self, now: Optional[datetime] = None) -> int:
+        now_iso = (now or utc_now()).isoformat()
         with self._connection() as conn:
             cursor = conn.execute(
                 """
                 UPDATE notifications
-                SET status = ?, error_message = 'Dispatch lease expired without confirmation',
-                    lease_worker_id = NULL, lease_expires_at = NULL
-                WHERE status = ? AND lease_expires_at < ?
+                SET status = ?,
+                    error_message = 'Dispatch lease expired without confirmation; external delivery effect is uncertain',
+                    lease_worker_id = NULL,
+                    lease_expires_at = NULL
+                WHERE status = ?
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= ?
                 """,
-                (DeliveryStatus.FAILED.value, DeliveryStatus.DISPATCHING.value, now_iso),
+                (DeliveryStatus.DELIVERY_UNCERTAIN.value, DeliveryStatus.DISPATCHING.value, now_iso),
             )
             return cursor.rowcount
 

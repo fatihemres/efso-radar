@@ -19,7 +19,9 @@ import logging
 import re
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
@@ -91,6 +93,159 @@ class TelegramAmbiguousOutcomeError(TelegramDeliveryError):
     """Raised on ambiguous timeouts or 504 where message may have already reached Telegram."""
 
 
+class TelegramDispatchOutcome(str, Enum):
+    """Explicit outcome classification for Telegram notification dispatch calls."""
+
+    CONFIRMED_SENT = "CONFIRMED_SENT"
+    PREVIEW_ONLY = "PREVIEW_ONLY"
+    HELD_QUIET_HOURS = "HELD_QUIET_HOURS"
+    SKIPPED_BELOW_THRESHOLD = "SKIPPED_BELOW_THRESHOLD"
+    DUPLICATE_ALREADY_SENT = "DUPLICATE_ALREADY_SENT"
+    BLOCKED_IN_FLIGHT = "BLOCKED_IN_FLIGHT"
+    BLOCKED_UNCERTAIN = "BLOCKED_UNCERTAIN"
+    BLOCKED_MAX_ATTEMPTS = "BLOCKED_MAX_ATTEMPTS"
+    DELIVERY_UNCERTAIN = "DELIVERY_UNCERTAIN"
+    FAILED_PRE_DISPATCH = "FAILED_PRE_DISPATCH"
+    FAILED_DELIVERY = "FAILED_DELIVERY"
+
+
+@dataclass(frozen=True)
+class TelegramDispatchResult:
+    """Typed dispatch metadata separating confirmed delivery from preview, duplicate, uncertain, and failure."""
+
+    record: NotificationRecord
+    outcome: TelegramDispatchOutcome
+    external_attempt_made: bool
+    confirmed_new_delivery: bool
+    recipient_chat_id: str = ""
+    recipient_role: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class LiveDispatchEligibility:
+    """Result of pre-claim live dispatch eligibility and authorized recipient resolution."""
+
+    eligible: bool
+    chat_id: str = ""
+    role: Optional[str] = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class TelegramSendAckClassification:
+    """Strict structural classification of an HTTP 200 Telegram sendMessage acknowledgement."""
+
+    status: DeliveryStatus
+    message_id: Optional[int] = None
+    reason: str = ""
+
+
+def classify_telegram_send_response(
+    status_code: int,
+    payload: Any,
+    *,
+    json_parse_error: Optional[str] = None,
+) -> TelegramSendAckClassification:
+    """Classify a Telegram sendMessage HTTP response fail-closed.
+
+    Confirmed ``SENT`` requires HTTP 200, strict boolean ``ok is True``, no
+    contradictory ``error_code``, a ``dict`` ``result``, and a positive integer
+    ``result.message_id`` (excluding booleans). Any malformed, incomplete, or
+    contradictory post-POST response returns ``DELIVERY_UNCERTAIN``. Explicit
+    ``FAILED`` is returned only for coherent negative client acknowledgements.
+    """
+    if status_code != 200:
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason=f"Unexpected HTTP status {status_code} after POST",
+        )
+    if json_parse_error is not None:
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason=f"Invalid JSON acknowledgement ({json_parse_error})",
+        )
+    if not isinstance(payload, dict):
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason=f"Unexpected JSON payload type {type(payload).__name__}",
+        )
+    if "ok" not in payload or type(payload["ok"]) is not bool:
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason="Missing or non-boolean 'ok' field in Telegram acknowledgement",
+        )
+
+    ok_val = payload["ok"]
+    if ok_val is True:
+        if "error_code" in payload and payload["error_code"] is not None:
+            return TelegramSendAckClassification(
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                reason="Contradictory Telegram response: ok=True with error_code",
+            )
+        result_obj = payload.get("result")
+        if not isinstance(result_obj, dict):
+            return TelegramSendAckClassification(
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                reason="Incomplete Telegram acknowledgement: missing or invalid 'result' object",
+            )
+        msg_id = result_obj.get("message_id")
+        if not (isinstance(msg_id, int) and not isinstance(msg_id, bool) and msg_id > 0):
+            return TelegramSendAckClassification(
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                reason="Incomplete Telegram acknowledgement: missing or invalid integer 'result.message_id'",
+            )
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.SENT,
+            message_id=msg_id,
+        )
+
+    # ok_val is False
+    if "result" in payload and payload["result"] is not None:
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason="Contradictory Telegram response: ok=False with non-null 'result'",
+        )
+
+    has_error_code = "error_code" in payload and payload["error_code"] is not None
+    err_code: Optional[int] = None
+    if has_error_code:
+        raw_err_code = payload["error_code"]
+        if not (isinstance(raw_err_code, int) and not isinstance(raw_err_code, bool)):
+            return TelegramSendAckClassification(
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                reason="Malformed non-integer 'error_code' in Telegram ok=False response",
+            )
+        err_code = raw_err_code
+        if err_code == 408 or err_code >= 500 or not (400 <= err_code < 500):
+            return TelegramSendAckClassification(
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                reason=f"Ambiguous Telegram error_code={err_code} in ok=False response",
+            )
+
+    has_desc = "description" in payload and payload["description"] is not None
+    if has_desc and not isinstance(payload["description"], str):
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason="Malformed non-string 'description' in Telegram ok=False response",
+        )
+    desc_text = payload["description"].strip() if has_desc else ""
+    if not has_error_code and not desc_text:
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason="Incomplete Telegram ok=False response without error_code or description",
+        )
+
+    detail_parts = []
+    if err_code is not None:
+        detail_parts.append(f"error_code={err_code}")
+    if desc_text:
+        detail_parts.append(f"description={desc_text}")
+    return TelegramSendAckClassification(
+        status=DeliveryStatus.FAILED,
+        reason=", ".join(detail_parts),
+    )
+
+
 def derive_telegram_category(assessment: EditorialAssessment) -> TelegramNotificationCategory:
     """Derive the logical Telegram message category for an editorial assessment."""
     if (
@@ -124,6 +279,133 @@ class TelegramNotificationChannel(NotificationChannel):
         self.transport = transport
         self._client = client
         self.repository = repository
+        self.last_dispatch_result: Optional[TelegramDispatchResult] = None
+
+    def _record_outcome(
+        self,
+        record: NotificationRecord,
+        outcome: TelegramDispatchOutcome,
+        *,
+        external_attempt_made: bool,
+        confirmed_new_delivery: bool,
+        recipient_chat_id: str = "",
+        recipient_role: Optional[str] = None,
+    ) -> NotificationRecord:
+        self.last_dispatch_result = TelegramDispatchResult(
+            record=record,
+            outcome=outcome,
+            external_attempt_made=external_attempt_made,
+            confirmed_new_delivery=confirmed_new_delivery,
+            recipient_chat_id=recipient_chat_id,
+            recipient_role=recipient_role,
+        )
+        return record
+
+    def _persist_outbox_outcome(
+        self,
+        *,
+        notification_id: str,
+        recipient_role: str,
+        target_chat: str,
+        category: TelegramNotificationCategory,
+        status: DeliveryStatus,
+        attempt_count: int,
+        max_attempts: int,
+        error_message: Optional[str],
+        now: datetime,
+        payload: Optional[dict[str, Any]] = None,
+        sent_at: Optional[datetime] = None,
+    ) -> None:
+        if self.repository is None:
+            return
+        deliv_rec = TelegramDeliveryRecord(
+            delivery_id=f"DELIV-{notification_id}",
+            message_key=notification_id,
+            recipient_role=recipient_role,
+            recipient_chat_id=target_chat,
+            category=category,
+            status=status,
+            attempt_count=attempt_count,
+            max_attempts=max_attempts,
+            error_message=error_message,
+            payload=payload or {},
+            created_at=now,
+            updated_at=now,
+            sent_at=sent_at,
+        )
+        self.repository.record_telegram_delivery(deliv_rec)
+
+    def resolve_live_dispatch_target(
+        self,
+        category: TelegramNotificationCategory,
+        target_chat_id: Optional[str] = None,
+    ) -> LiveDispatchEligibility:
+        """Validate live Telegram dispatch eligibility and resolve an authorized recipient without claiming or sending."""
+        if not self.settings.telegram_delivery_enabled:
+            return LiveDispatchEligibility(
+                eligible=False,
+                reason="TELEGRAM_DELIVERY_ENABLED is False",
+            )
+        token = (self.settings.telegram_bot_token or "").strip()
+        if not token:
+            return LiveDispatchEligibility(
+                eligible=False,
+                reason="TELEGRAM_BOT_TOKEN is not configured",
+            )
+        if self.settings.storage_mode in ("turso", "cloud") and self.repository is None:
+            return LiveDispatchEligibility(
+                eligible=False,
+                reason="Authoritative StateRepository is required in cloud storage mode",
+            )
+
+        expected_role = (
+            "ADMIN"
+            if category == TelegramNotificationCategory.OPERATIONAL_HEALTH_REPORT
+            else "PRIMARY_EDITOR"
+        )
+
+        if target_chat_id is not None:
+            candidate_chat = str(target_chat_id).strip()
+            if not candidate_chat or not self.settings.is_chat_id_allowed(candidate_chat):
+                return LiveDispatchEligibility(
+                    eligible=False,
+                    reason=f"Recipient '{self.settings.get_masked_chat_id(candidate_chat)}' is not allowlisted",
+                )
+            role = self.settings.get_recipient_role(candidate_chat)
+            if role != expected_role:
+                return LiveDispatchEligibility(
+                    eligible=False,
+                    chat_id=candidate_chat,
+                    role=role,
+                    reason=f"Recipient role '{role}' is not authorized for {category.value} (expected {expected_role})",
+                )
+            return LiveDispatchEligibility(eligible=True, chat_id=candidate_chat, role=role)
+
+        recipients = [
+            r
+            for r in self.settings.get_recipients_for_category(category)
+            if r.get("role") == expected_role
+        ]
+        if not recipients:
+            return LiveDispatchEligibility(
+                eligible=False,
+                reason=f"No authorized {expected_role} recipient configured or allowlisted for {category.value}",
+            )
+        candidate_chat = str(recipients[0]["chat_id"]).strip()
+        if not candidate_chat or not self.settings.is_chat_id_allowed(candidate_chat):
+            return LiveDispatchEligibility(
+                eligible=False,
+                reason=f"Recipient '{self.settings.get_masked_chat_id(candidate_chat)}' is not allowlisted",
+            )
+        role = self.settings.get_recipient_role(candidate_chat)
+        if role != expected_role:
+            return LiveDispatchEligibility(
+                eligible=False,
+                chat_id=candidate_chat,
+                role=role,
+                reason=f"Recipient role '{role}' is not authorized for {category.value} (expected {expected_role})",
+            )
+        return LiveDispatchEligibility(eligible=True, chat_id=candidate_chat, role=role)
 
     def _sanitize(self, text: str) -> str:
         return sanitize_telegram_text(text, self.settings.telegram_bot_token)
@@ -149,6 +431,7 @@ class TelegramNotificationChannel(NotificationChannel):
         custom_message: Optional[str] = None,
     ) -> NotificationRecord:
         """Send or preview an editorial assessment or operational report in the private owner chat."""
+        self.last_dispatch_result = None
         current_now = now or utc_now()
         derived_category = category or (derive_telegram_category(assessment) if assessment else TelegramNotificationCategory.OPERATIONAL_HEALTH_REPORT)
         # 1. Format message according to its logical category
@@ -187,7 +470,7 @@ class TelegramNotificationChannel(NotificationChannel):
                 logger.info("Bypassing quiet hours for breaking news with score %d", score)
             elif self.settings.quiet_hours_behavior == "DISCARD":
                 logger.info("Discarding notification during quiet hours: %s", headline_tr)
-                return NotificationRecord(
+                rec = NotificationRecord(
                     notification_id=notification_id,
                     story_id=story_id,
                     update_id=update_id,
@@ -200,9 +483,15 @@ class TelegramNotificationChannel(NotificationChannel):
                     score=score,
                     category=derived_category,
                 )
+                return self._record_outcome(
+                    rec,
+                    TelegramDispatchOutcome.SKIPPED_BELOW_THRESHOLD,
+                    external_attempt_made=False,
+                    confirmed_new_delivery=False,
+                )
             else:  # "HOLD" default
                 logger.info("Holding notification for quiet hours: %s", headline_tr)
-                return NotificationRecord(
+                rec = NotificationRecord(
                     notification_id=notification_id,
                     story_id=story_id,
                     update_id=update_id,
@@ -215,17 +504,24 @@ class TelegramNotificationChannel(NotificationChannel):
                     score=score,
                     category=derived_category,
                 )
+                return self._record_outcome(
+                    rec,
+                    TelegramDispatchOutcome.HELD_QUIET_HOURS,
+                    external_attempt_made=False,
+                    confirmed_new_delivery=False,
+                )
 
         # 3. Resolve recipient and enforce fail-closed editorial routing
         is_live_delivery = bool(self.settings.telegram_delivery_enabled and not dry_run)
         is_editorial = derived_category != TelegramNotificationCategory.OPERATIONAL_HEALTH_REPORT
+        resolved_role: Optional[str] = None
         if target_chat_id:
             chat_id = str(target_chat_id).strip()
             if not self.settings.is_chat_id_allowed(chat_id):
                 masked_id = f"{chat_id[:2]}...{chat_id[-2:]}" if len(chat_id) > 4 else "***"
                 err_msg = f"Unauthorized recipient: chat_id '{masked_id}' is not in allowed_chat_ids"
                 logger.error("%s", err_msg)
-                return NotificationRecord(
+                rec = NotificationRecord(
                     notification_id=notification_id,
                     story_id=story_id,
                     update_id=update_id,
@@ -239,10 +535,17 @@ class TelegramNotificationChannel(NotificationChannel):
                     error_message=err_msg,
                     category=derived_category,
                 )
+                return self._record_outcome(
+                    rec,
+                    TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                    external_attempt_made=False,
+                    confirmed_new_delivery=False,
+                )
             # Enforce recipient separation:
             # PRIMARY_EDITOR: editorial bulletins and verified news.
             # ADMIN: operational health reporting only.
             role = self.settings.get_recipient_role(chat_id)
+            resolved_role = role
             if is_editorial:
                 if is_live_delivery:
                     if role != "PRIMARY_EDITOR":
@@ -251,7 +554,7 @@ class TelegramNotificationChannel(NotificationChannel):
                             f"is strictly restricted to PRIMARY_EDITOR. Target recipient role '{role}' is rejected."
                         )
                         logger.error("%s", err_msg)
-                        return NotificationRecord(
+                        rec = NotificationRecord(
                             notification_id=notification_id,
                             story_id=story_id,
                             update_id=update_id,
@@ -264,6 +567,14 @@ class TelegramNotificationChannel(NotificationChannel):
                             score=score,
                             error_message=err_msg,
                             category=derived_category,
+                        )
+                        return self._record_outcome(
+                            rec,
+                            TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                            external_attempt_made=False,
+                            confirmed_new_delivery=False,
+                            recipient_chat_id=chat_id,
+                            recipient_role=role,
                         )
                 elif role == "ADMIN":
                     if not self.settings.legacy_editorial_fallback:
@@ -272,7 +583,7 @@ class TelegramNotificationChannel(NotificationChannel):
                             f"Editorial notification '{derived_category.value}' cannot be sent to ADMIN."
                         )
                         logger.error("%s", err_msg)
-                        return NotificationRecord(
+                        rec = NotificationRecord(
                             notification_id=notification_id,
                             story_id=story_id,
                             update_id=update_id,
@@ -285,6 +596,14 @@ class TelegramNotificationChannel(NotificationChannel):
                             score=score,
                             error_message=err_msg,
                             category=derived_category,
+                        )
+                        return self._record_outcome(
+                            rec,
+                            TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                            external_attempt_made=False,
+                            confirmed_new_delivery=False,
+                            recipient_chat_id=chat_id,
+                            recipient_role=role,
                         )
                     else:
                         logger.info("Permitting legacy offline editorial preview for ADMIN (legacy_editorial_fallback=True)")
@@ -296,7 +615,7 @@ class TelegramNotificationChannel(NotificationChannel):
                         f"Target recipient role '{role}' is prohibited."
                     )
                     logger.error("%s", err_msg)
-                    return NotificationRecord(
+                    rec = NotificationRecord(
                         notification_id=notification_id,
                         story_id=story_id,
                         update_id=update_id,
@@ -310,6 +629,14 @@ class TelegramNotificationChannel(NotificationChannel):
                         error_message=err_msg,
                         category=derived_category,
                     )
+                    return self._record_outcome(
+                        rec,
+                        TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                        external_attempt_made=False,
+                        confirmed_new_delivery=False,
+                        recipient_chat_id=chat_id,
+                        recipient_role=role,
+                    )
         else:
             recipients = self.settings.get_recipients_for_category(derived_category)
             if is_live_delivery:
@@ -318,13 +645,14 @@ class TelegramNotificationChannel(NotificationChannel):
                 else:
                     recipients = [r for r in recipients if r.get("role") == "ADMIN"]
             if recipients:
-                chat_id = recipients[0]["chat_id"]
+                chat_id = str(recipients[0]["chat_id"]).strip()
+                resolved_role = recipients[0].get("role")
             elif self.settings.telegram_chat_id or self.settings.telegram_primary_editor_chat_id or self.settings.telegram_delivery_enabled:
                 cat_name = derived_category.value if hasattr(derived_category, "value") else str(derived_category)
                 expected_role = "PRIMARY_EDITOR" if is_editorial else "ADMIN"
                 err_msg = f"No authorized {expected_role} recipient configured or allowlisted for category '{cat_name}'. Routing failed closed."
                 logger.error("%s", err_msg)
-                return NotificationRecord(
+                rec = NotificationRecord(
                     notification_id=notification_id,
                     story_id=story_id,
                     update_id=update_id,
@@ -338,14 +666,22 @@ class TelegramNotificationChannel(NotificationChannel):
                     error_message=err_msg,
                     category=derived_category,
                 )
+                return self._record_outcome(
+                    rec,
+                    TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                    external_attempt_made=False,
+                    confirmed_new_delivery=False,
+                )
             else:
                 chat_id = ""
 
-        # 3. Safe Delivery Control: Dry-run or delivery disabled by default
+        # 3. Safe Delivery Control: Dry-run or delivery disabled by default (depends on resolved chat_id, not ADMIN ID)
+        has_token = bool(self.settings.telegram_bot_token and self.settings.telegram_bot_token.strip())
         is_live_enabled = (
             self.settings.telegram_delivery_enabled
             and not dry_run
-            and bool(self.settings.telegram_bot_token and self.settings.telegram_chat_id)
+            and has_token
+            and bool(chat_id)
         )
 
         if not is_live_enabled:
@@ -353,21 +689,29 @@ class TelegramNotificationChannel(NotificationChannel):
                 "[SAFE PREVIEW / DELIVERY DISABLED] [%s] Generated for story %s (chat: %s)",
                 derived_category.value,
                 story_id,
-                self.settings.get_masked_chat_id(),
+                self.settings.get_masked_chat_id(chat_id or None),
             )
-            return NotificationRecord(
+            rec = NotificationRecord(
                 notification_id=notification_id,
                 story_id=story_id,
                 update_id=update_id,
-                kind=assessment.kind,
+                kind=kind,
                 channel=channel_name,
                 sent_at=current_now,
                 status=DeliveryStatus.SENT,
                 message_text=message_text,
-                headline_tr=assessment.headline_tr,
-                score=assessment.score,
+                headline_tr=headline_tr,
+                score=score,
                 category=derived_category,
                 is_preview=True,
+            )
+            return self._record_outcome(
+                rec,
+                TelegramDispatchOutcome.PREVIEW_ONLY,
+                external_attempt_made=False,
+                confirmed_new_delivery=False,
+                recipient_chat_id=chat_id,
+                recipient_role=resolved_role,
             )
 
         # 4. Privacy & Authentication Gate: Enforce chat ID allowlist on live dispatch
@@ -375,19 +719,27 @@ class TelegramNotificationChannel(NotificationChannel):
             masked_id = f"{chat_id[:2]}...{chat_id[-2:]}" if len(chat_id) > 4 else "***"
             err_msg = f"Unauthorized recipient: chat_id '{masked_id}' is not in allowed_chat_ids"
             logger.error(err_msg)
-            return NotificationRecord(
+            rec = NotificationRecord(
                 notification_id=notification_id,
                 story_id=story_id,
                 update_id=update_id,
-                kind=assessment.kind,
+                kind=kind,
                 channel=channel_name,
                 sent_at=current_now,
                 status=DeliveryStatus.FAILED,
                 message_text=message_text,
-                headline_tr=assessment.headline_tr,
-                score=assessment.score,
+                headline_tr=headline_tr,
+                score=score,
                 error_message=err_msg,
                 category=derived_category,
+            )
+            return self._record_outcome(
+                rec,
+                TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                external_attempt_made=False,
+                confirmed_new_delivery=False,
+                recipient_chat_id=chat_id,
+                recipient_role=resolved_role,
             )
 
         # 5. Live Dispatch with Bounded Retries and Backoff
@@ -413,12 +765,14 @@ class TelegramNotificationChannel(NotificationChannel):
         target_chat_id: Optional[str] = None,
     ) -> NotificationRecord:
         """Send or preview a grouped periodic editorial digest (EDITORIAL_DIGEST)."""
+        self.last_dispatch_result = None
         current_now = now or utc_now()
         if not notification_id:
             stable_digest_id = compute_stable_digest_identity(assessments)
             notification_id = f"DIGEST-{stable_digest_id[:16]}"
 
         is_live_delivery = bool(self.settings.telegram_delivery_enabled and not dry_run)
+        resolved_role: Optional[str] = None
         if target_chat_id:
             chat_id = str(target_chat_id).strip()
             if not self.settings.is_chat_id_allowed(chat_id):
@@ -426,7 +780,7 @@ class TelegramNotificationChannel(NotificationChannel):
                 err_msg = f"Unauthorized recipient: chat_id '{masked_id}' is not in allowed_chat_ids"
                 logger.error("%s", err_msg)
                 story_id = assessments[0].parent_story_id or assessments[0].article_ids[0][:8] if assessments else "DIGEST"
-                return NotificationRecord(
+                rec = NotificationRecord(
                     notification_id=notification_id,
                     story_id=story_id,
                     update_id=None,
@@ -440,7 +794,14 @@ class TelegramNotificationChannel(NotificationChannel):
                     error_message=err_msg,
                     category=TelegramNotificationCategory.EDITORIAL_DIGEST,
                 )
+                return self._record_outcome(
+                    rec,
+                    TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                    external_attempt_made=False,
+                    confirmed_new_delivery=False,
+                )
             role = self.settings.get_recipient_role(chat_id)
+            resolved_role = role
             if is_live_delivery:
                 if role != "PRIMARY_EDITOR":
                     err_msg = (
@@ -449,7 +810,7 @@ class TelegramNotificationChannel(NotificationChannel):
                     )
                     logger.error("%s", err_msg)
                     story_id = assessments[0].parent_story_id or assessments[0].article_ids[0][:8] if assessments else "DIGEST"
-                    return NotificationRecord(
+                    rec = NotificationRecord(
                         notification_id=notification_id,
                         story_id=story_id,
                         update_id=None,
@@ -462,6 +823,14 @@ class TelegramNotificationChannel(NotificationChannel):
                         score=85,
                         error_message=err_msg,
                         category=TelegramNotificationCategory.EDITORIAL_DIGEST,
+                    )
+                    return self._record_outcome(
+                        rec,
+                        TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                        external_attempt_made=False,
+                        confirmed_new_delivery=False,
+                        recipient_chat_id=chat_id,
+                        recipient_role=role,
                     )
             elif role == "ADMIN":
                 if not self.settings.legacy_editorial_fallback:
@@ -471,7 +840,7 @@ class TelegramNotificationChannel(NotificationChannel):
                     )
                     logger.error("%s", err_msg)
                     story_id = assessments[0].parent_story_id or assessments[0].article_ids[0][:8] if assessments else "DIGEST"
-                    return NotificationRecord(
+                    rec = NotificationRecord(
                         notification_id=notification_id,
                         story_id=story_id,
                         update_id=None,
@@ -485,6 +854,14 @@ class TelegramNotificationChannel(NotificationChannel):
                         error_message=err_msg,
                         category=TelegramNotificationCategory.EDITORIAL_DIGEST,
                     )
+                    return self._record_outcome(
+                        rec,
+                        TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                        external_attempt_made=False,
+                        confirmed_new_delivery=False,
+                        recipient_chat_id=chat_id,
+                        recipient_role=role,
+                    )
                 else:
                     logger.info("Permitting legacy offline editorial digest preview for ADMIN (legacy_editorial_fallback=True)")
         else:
@@ -492,12 +869,13 @@ class TelegramNotificationChannel(NotificationChannel):
             if is_live_delivery:
                 recipients = [r for r in recipients if r.get("role") == "PRIMARY_EDITOR"]
             if recipients:
-                chat_id = recipients[0]["chat_id"]
+                chat_id = str(recipients[0]["chat_id"]).strip()
+                resolved_role = recipients[0].get("role")
             elif self.settings.telegram_chat_id or self.settings.telegram_primary_editor_chat_id or self.settings.telegram_delivery_enabled:
                 err_msg = "No authorized PRIMARY_EDITOR recipient configured or allowlisted for category 'EDITORIAL_DIGEST'. Routing failed closed."
                 logger.error("%s", err_msg)
                 story_id = assessments[0].parent_story_id or assessments[0].article_ids[0][:8] if assessments else "DIGEST"
-                return NotificationRecord(
+                rec = NotificationRecord(
                     notification_id=notification_id,
                     story_id=story_id,
                     update_id=None,
@@ -511,24 +889,32 @@ class TelegramNotificationChannel(NotificationChannel):
                     error_message=err_msg,
                     category=TelegramNotificationCategory.EDITORIAL_DIGEST,
                 )
+                return self._record_outcome(
+                    rec,
+                    TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                    external_attempt_made=False,
+                    confirmed_new_delivery=False,
+                )
             else:
                 chat_id = ""
         digest_text = format_telegram_digest(assessments, window_label=window_label)
         story_id = assessments[0].parent_story_id or assessments[0].article_ids[0][:8] if assessments else "DIGEST"
 
+        has_token = bool(self.settings.telegram_bot_token and self.settings.telegram_bot_token.strip())
         is_live_enabled = (
             self.settings.telegram_delivery_enabled
             and not dry_run
-            and bool(self.settings.telegram_bot_token and self.settings.telegram_chat_id)
+            and has_token
+            and bool(chat_id)
         )
 
         if not is_live_enabled:
             logger.info(
                 "[SAFE PREVIEW / DELIVERY DISABLED] [EDITORIAL_DIGEST] Generated %d items (chat: %s)",
                 len(assessments),
-                self.settings.get_masked_chat_id(),
+                self.settings.get_masked_chat_id(chat_id or None),
             )
-            return NotificationRecord(
+            rec = NotificationRecord(
                 notification_id=notification_id,
                 story_id=story_id,
                 update_id=None,
@@ -542,13 +928,21 @@ class TelegramNotificationChannel(NotificationChannel):
                 category=TelegramNotificationCategory.EDITORIAL_DIGEST,
                 is_preview=True,
             )
+            return self._record_outcome(
+                rec,
+                TelegramDispatchOutcome.PREVIEW_ONLY,
+                external_attempt_made=False,
+                confirmed_new_delivery=False,
+                recipient_chat_id=chat_id,
+                recipient_role=resolved_role,
+            )
 
         # Check allowlist on live dispatch
         if not self.settings.is_chat_id_allowed(chat_id):
             masked_id = f"{chat_id[:2]}...{chat_id[-2:]}" if len(chat_id) > 4 else "***"
             err_msg = f"Unauthorized recipient: chat_id '{masked_id}' is not in allowed_chat_ids"
             logger.error(err_msg)
-            return NotificationRecord(
+            rec = NotificationRecord(
                 notification_id=notification_id,
                 story_id=story_id,
                 update_id=None,
@@ -561,6 +955,14 @@ class TelegramNotificationChannel(NotificationChannel):
                 score=85,
                 error_message=err_msg,
                 category=TelegramNotificationCategory.EDITORIAL_DIGEST,
+            )
+            return self._record_outcome(
+                rec,
+                TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                external_attempt_made=False,
+                confirmed_new_delivery=False,
+                recipient_chat_id=chat_id,
+                recipient_role=resolved_role,
             )
 
         return self._dispatch_telegram(
@@ -744,13 +1146,16 @@ class TelegramNotificationChannel(NotificationChannel):
         - HTTP 403: Access failure / bot blocked -> FAILED immediately (no retry).
         - HTTP 429: Rate limited -> sleep and retry if attempts remain; else FAILED.
         - HTTP 504: Gateway timeout -> DELIVERY_UNCERTAIN immediately (no retry to prevent duplicates).
-        - HTTP 5xx: Server error -> retry if attempts remain; else FAILED.
+        - HTTP 5xx: Server error -> DELIVERY_UNCERTAIN immediately (no retry to prevent duplicates).
         - httpx.TimeoutException: Ambiguous network timeout -> DELIVERY_UNCERTAIN immediately (no retry).
-        - httpx.TransportError: Network connection error -> retry if attempts remain; else FAILED.
+        - httpx.TransportError: Ambiguous network transport error -> DELIVERY_UNCERTAIN immediately (no retry).
         """
-        endpoint = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/sendMessage"
+        self.last_dispatch_result = None
+        token = (self.settings.telegram_bot_token or "").strip()
+        target_chat = str(target_chat_id).strip()
+        endpoint = f"https://api.telegram.org/bot{token}/sendMessage"
         payload = {
-            "chat_id": target_chat_id,
+            "chat_id": target_chat,
             "text": message_text,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
@@ -771,7 +1176,7 @@ class TelegramNotificationChannel(NotificationChannel):
                 "Failing closed before dispatch without making external network calls."
             )
             logger.warning("%s", err_msg)
-            return NotificationRecord(
+            rec = NotificationRecord(
                 notification_id=notification_id,
                 story_id=story_id,
                 update_id=update_id,
@@ -785,14 +1190,19 @@ class TelegramNotificationChannel(NotificationChannel):
                 error_message=err_msg,
                 category=category,
             )
+            return self._record_outcome(
+                rec,
+                TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                external_attempt_made=False,
+                confirmed_new_delivery=False,
+                recipient_chat_id=target_chat,
+            )
 
-        # 1. Privacy & Authentication Gate: Enforce chat ID allowlist on lowest dispatch boundary
-        target_chat = str(target_chat_id).strip()
-        if not target_chat or not self.settings.is_chat_id_allowed(target_chat):
-            masked_id = f"{target_chat[:2]}...{target_chat[-2:]}" if len(target_chat) > 4 else "***"
-            err_msg = f"Unauthorized recipient: target_chat_id '{masked_id}' is not in allowed_chat_ids."
-            logger.error("%s", err_msg)
-            return NotificationRecord(
+        # 0b. Bot token presence gate: fail closed before claiming or making HTTP calls
+        if not token:
+            err_msg = "Bot token missing: TELEGRAM_BOT_TOKEN is not configured. Failing closed before dispatch."
+            logger.warning("%s", err_msg)
+            rec = NotificationRecord(
                 notification_id=notification_id,
                 story_id=story_id,
                 update_id=update_id,
@@ -805,6 +1215,40 @@ class TelegramNotificationChannel(NotificationChannel):
                 score=score,
                 error_message=err_msg,
                 category=category,
+            )
+            return self._record_outcome(
+                rec,
+                TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                external_attempt_made=False,
+                confirmed_new_delivery=False,
+                recipient_chat_id=target_chat,
+            )
+
+        # 1. Privacy & Authentication Gate: Enforce chat ID allowlist on lowest dispatch boundary
+        if not target_chat or not self.settings.is_chat_id_allowed(target_chat):
+            masked_id = f"{target_chat[:2]}...{target_chat[-2:]}" if len(target_chat) > 4 else "***"
+            err_msg = f"Unauthorized recipient: target_chat_id '{masked_id}' is not in allowed_chat_ids."
+            logger.error("%s", err_msg)
+            rec = NotificationRecord(
+                notification_id=notification_id,
+                story_id=story_id,
+                update_id=update_id,
+                kind=kind,
+                channel=channel_name,
+                sent_at=now,
+                status=DeliveryStatus.FAILED,
+                message_text=message_text,
+                headline_tr=headline_tr,
+                score=score,
+                error_message=err_msg,
+                category=category,
+            )
+            return self._record_outcome(
+                rec,
+                TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                external_attempt_made=False,
+                confirmed_new_delivery=False,
+                recipient_chat_id=target_chat,
             )
 
         # 2. Category-to-Role Authorization Gate:
@@ -819,7 +1263,7 @@ class TelegramNotificationChannel(NotificationChannel):
                     f"Target recipient role '{recipient_role}' is prohibited."
                 )
                 logger.error("%s", err_msg)
-                return NotificationRecord(
+                rec = NotificationRecord(
                     notification_id=notification_id,
                     story_id=story_id,
                     update_id=update_id,
@@ -832,6 +1276,14 @@ class TelegramNotificationChannel(NotificationChannel):
                     score=score,
                     error_message=err_msg,
                     category=category,
+                )
+                return self._record_outcome(
+                    rec,
+                    TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                    external_attempt_made=False,
+                    confirmed_new_delivery=False,
+                    recipient_chat_id=target_chat,
+                    recipient_role=recipient_role,
                 )
         else:
             if recipient_role != "PRIMARY_EDITOR":
@@ -840,7 +1292,7 @@ class TelegramNotificationChannel(NotificationChannel):
                     f"is strictly restricted to PRIMARY_EDITOR. Target recipient role '{recipient_role}' is prohibited."
                 )
                 logger.error("%s", err_msg)
-                return NotificationRecord(
+                rec = NotificationRecord(
                     notification_id=notification_id,
                     story_id=story_id,
                     update_id=update_id,
@@ -853,6 +1305,14 @@ class TelegramNotificationChannel(NotificationChannel):
                     score=score,
                     error_message=err_msg,
                     category=category,
+                )
+                return self._record_outcome(
+                    rec,
+                    TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                    external_attempt_made=False,
+                    confirmed_new_delivery=False,
+                    recipient_chat_id=target_chat,
+                    recipient_role=recipient_role,
                 )
 
         delivery_id = f"DELIV-{notification_id}"
@@ -865,7 +1325,7 @@ class TelegramNotificationChannel(NotificationChannel):
                 "to ensure durable pre-send claims. Failing closed before HTTP dispatch."
             )
             logger.error("%s", err_msg)
-            return NotificationRecord(
+            rec = NotificationRecord(
                 notification_id=notification_id,
                 story_id=story_id,
                 update_id=update_id,
@@ -879,6 +1339,14 @@ class TelegramNotificationChannel(NotificationChannel):
                 error_message=err_msg,
                 category=category,
             )
+            return self._record_outcome(
+                rec,
+                TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                external_attempt_made=False,
+                confirmed_new_delivery=False,
+                recipient_chat_id=target_chat,
+                recipient_role=recipient_role,
+            )
 
         # Durable Pre-Send Delivery Claim:
         # Atomically claim the delivery attempt in telegram_delivery_records before any external HTTP dispatch.
@@ -888,7 +1356,7 @@ class TelegramNotificationChannel(NotificationChannel):
                     delivery_id=delivery_id,
                     message_key=notification_id,
                     recipient_role=recipient_role,
-                    recipient_chat_id=target_chat_id,
+                    recipient_chat_id=target_chat,
                     category=category,
                     payload={"story_id": story_id, "update_id": update_id},
                     max_attempts=max_attempts,
@@ -896,7 +1364,7 @@ class TelegramNotificationChannel(NotificationChannel):
             except Exception as exc:
                 err_msg = f"Delivery claim failed closed: repository error {self._sanitize(str(exc))}"
                 logger.error("%s", err_msg)
-                return NotificationRecord(
+                rec = NotificationRecord(
                     notification_id=notification_id,
                     story_id=story_id,
                     update_id=update_id,
@@ -910,57 +1378,84 @@ class TelegramNotificationChannel(NotificationChannel):
                     error_message=err_msg,
                     category=category,
                 )
+                return self._record_outcome(
+                    rec,
+                    TelegramDispatchOutcome.FAILED_PRE_DISPATCH,
+                    external_attempt_made=False,
+                    confirmed_new_delivery=False,
+                    recipient_chat_id=target_chat,
+                    recipient_role=recipient_role,
+                )
 
             if not claimed:
                 err_msg = f"Delivery claim rejected: duplicate message or in-flight claim holds {notification_id}"
                 logger.warning("%s", err_msg)
-                existing = self.repository.get_telegram_delivery(target_chat_id, notification_id)
-                return NotificationRecord(
+                existing = self.repository.get_telegram_delivery(target_chat, notification_id)
+                existing_status = existing.status if existing else DeliveryStatus.FAILED
+                if existing_status == DeliveryStatus.SENT:
+                    blocked_outcome = TelegramDispatchOutcome.DUPLICATE_ALREADY_SENT
+                elif existing_status == DeliveryStatus.DELIVERY_UNCERTAIN:
+                    blocked_outcome = TelegramDispatchOutcome.BLOCKED_UNCERTAIN
+                elif existing_status == DeliveryStatus.DISPATCHING:
+                    blocked_outcome = TelegramDispatchOutcome.BLOCKED_IN_FLIGHT
+                elif existing and existing.attempt_count >= existing.max_attempts:
+                    blocked_outcome = TelegramDispatchOutcome.BLOCKED_MAX_ATTEMPTS
+                else:
+                    blocked_outcome = TelegramDispatchOutcome.FAILED_PRE_DISPATCH
+                rec = NotificationRecord(
                     notification_id=notification_id,
                     story_id=story_id,
                     update_id=update_id,
                     kind=kind,
                     channel=channel_name,
                     sent_at=now,
-                    status=existing.status if existing else DeliveryStatus.FAILED,
+                    status=existing_status,
                     message_text=message_text,
                     headline_tr=headline_tr,
                     score=score,
                     error_message=err_msg,
                     category=category,
                 )
+                return self._record_outcome(
+                    rec,
+                    blocked_outcome,
+                    external_attempt_made=False,
+                    confirmed_new_delivery=False,
+                    recipient_chat_id=target_chat,
+                    recipient_role=recipient_role,
+                )
 
+        post_invoked = False
+        attempts_made = 0
         with self._get_http_client() as client:
             for attempt in range(1, max_attempts + 1):
                 try:
+                    post_invoked = True
+                    attempts_made = attempt
                     resp = client.post(endpoint, json=payload)
 
-                    # 1. Permanent client validation error (HTTP 400)
+                    # 1. Permanent client/auth validation errors (HTTP 400, 401, 403, 404)
                     # Never assume all HTTP 400 responses mean unauthorized recipients!
-                    if resp.status_code == 400:
+                    if resp.status_code in (400, 401, 403, 404):
                         desc = ""
                         try:
-                            desc = resp.json().get("description", "")
+                            err_json = resp.json()
+                            desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
                         except Exception:
                             desc = resp.text[:200]
-                        last_error = self._sanitize(f"Telegram request validation error (HTTP 400): {desc}")
-                        logger.error("Request validation failure (HTTP 400): %s", last_error)
+                        if resp.status_code == 400:
+                            last_error = self._sanitize(f"Telegram request validation error (HTTP 400): {desc}")
+                            logger.error("Request validation failure (HTTP 400): %s", last_error)
+                        elif resp.status_code in (401, 403):
+                            last_error = self._sanitize(f"Telegram access failure (HTTP {resp.status_code}): {desc}")
+                            logger.error("Access failure (HTTP %d): %s", resp.status_code, last_error)
+                        else:
+                            last_error = self._sanitize(f"Telegram endpoint or entity not found (HTTP 404): {desc}")
+                            logger.error("Not found failure (HTTP 404): %s", last_error)
                         final_status = DeliveryStatus.FAILED
                         break
 
-                    # 2. Permanent access failure (HTTP 403)
-                    if resp.status_code == 403:
-                        desc = ""
-                        try:
-                            desc = resp.json().get("description", "")
-                        except Exception:
-                            desc = resp.text[:200]
-                        last_error = self._sanitize(f"Telegram access failure (HTTP 403): {desc}")
-                        logger.error("Access failure (HTTP 403): %s", last_error)
-                        final_status = DeliveryStatus.FAILED
-                        break
-
-                    # 3. Rate limiting (HTTP 429)
+                    # 2. Rate limiting (HTTP 429)
                     if resp.status_code == 429:
                         retry_after = 1.0
                         try:
@@ -977,12 +1472,14 @@ class TelegramNotificationChannel(NotificationChannel):
                         final_status = DeliveryStatus.FAILED
                         break
 
-                    # 4. Ambiguous Server Errors (HTTP 500, 502, 503, 504, 5xx)
+                    # 3. Ambiguous Timeouts & Server Errors (HTTP 408, 500, 502, 503, 504, 5xx)
                     # Telegram server or upstream reverse proxy may have processed and delivered the message.
                     # Never retry automatically to prevent duplicate message deliveries.
-                    if resp.status_code >= 500:
+                    if resp.status_code == 408 or resp.status_code >= 500:
                         if resp.status_code == 504:
                             last_error = "Ambiguous Telegram server outcome (HTTP 504 Gateway Timeout): Automatic retry skipped to prevent duplicate delivery."
+                        elif resp.status_code == 408:
+                            last_error = "Ambiguous Telegram server outcome (HTTP 408 Request Timeout): Automatic retry skipped to prevent duplicate delivery."
                         else:
                             last_error = self._sanitize(
                                 f"Ambiguous Telegram server error (HTTP {resp.status_code}): {resp.text[:200]}. "
@@ -990,57 +1487,110 @@ class TelegramNotificationChannel(NotificationChannel):
                             )
                         logger.warning("Ambiguous server response (HTTP %d) on attempt %d: %s", resp.status_code, attempt, last_error)
                         final_status = DeliveryStatus.DELIVERY_UNCERTAIN
-                        if self.repository is not None:
-                            deliv_rec = TelegramDeliveryRecord(
-                                delivery_id=f"DELIV-{notification_id}",
-                                message_key=notification_id,
-                                recipient_role=self.settings.get_recipient_role(target_chat_id) or "AUTHORIZED_RECIPIENT",
-                                recipient_chat_id=target_chat_id,
+                        try:
+                            self._persist_outbox_outcome(
+                                notification_id=notification_id,
+                                recipient_role=recipient_role,
+                                target_chat=target_chat,
                                 category=category,
                                 status=DeliveryStatus.DELIVERY_UNCERTAIN,
                                 attempt_count=attempt,
                                 max_attempts=max_attempts,
                                 error_message=last_error,
-                                created_at=now,
-                                updated_at=now,
+                                now=now,
                             )
-                            try:
-                                self.repository.record_telegram_delivery(deliv_rec)
-                            except Exception as ex:
-                                logger.error("Failed to record DELIVERY_UNCERTAIN in repository: %s", ex)
+                        except Exception as ex:
+                            logger.error("Failed to record DELIVERY_UNCERTAIN in repository: %s", ex)
                         break
 
-                    # 5. Success (HTTP 200)
-                    resp_json = resp.json()
-                    if resp_json.get("ok"):
-                        msg_id = resp_json.get("result", {}).get("message_id")
+                    # 4. Any non-200 HTTP status after POST is unexpected/ambiguous
+                    if resp.status_code != 200:
+                        last_error = self._sanitize(
+                            f"Ambiguous Telegram HTTP {resp.status_code} response: {resp.text[:200]}. "
+                            "Automatic retry skipped to prevent duplicate delivery."
+                        )
+                        logger.warning("Unexpected HTTP %d after POST on attempt %d: %s", resp.status_code, attempt, last_error)
+                        final_status = DeliveryStatus.DELIVERY_UNCERTAIN
+                        try:
+                            self._persist_outbox_outcome(
+                                notification_id=notification_id,
+                                recipient_role=recipient_role,
+                                target_chat=target_chat,
+                                category=category,
+                                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                                attempt_count=attempt,
+                                max_attempts=max_attempts,
+                                error_message=last_error,
+                                now=now,
+                            )
+                        except Exception as ex:
+                            logger.error("Failed to record DELIVERY_UNCERTAIN in repository: %s", ex)
+                        break
+
+                    # 5. Parse and strictly classify HTTP 200 response acknowledgement
+                    resp_json: Any = None
+                    parse_err: Optional[str] = None
+                    try:
+                        resp_json = resp.json()
+                    except Exception as parse_exc:
+                        parse_err = str(parse_exc)
+
+                    ack = classify_telegram_send_response(
+                        resp.status_code,
+                        resp_json,
+                        json_parse_error=parse_err,
+                    )
+
+                    if ack.status == DeliveryStatus.DELIVERY_UNCERTAIN:
+                        last_error = self._sanitize(
+                            f"Ambiguous Telegram HTTP {resp.status_code} response: {ack.reason}. "
+                            "Automatic retry skipped to prevent duplicate delivery."
+                        )
+                        logger.warning("%s", last_error)
+                        final_status = DeliveryStatus.DELIVERY_UNCERTAIN
+                        try:
+                            self._persist_outbox_outcome(
+                                notification_id=notification_id,
+                                recipient_role=recipient_role,
+                                target_chat=target_chat,
+                                category=category,
+                                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                                attempt_count=attempt,
+                                max_attempts=max_attempts,
+                                error_message=last_error,
+                                now=now,
+                            )
+                        except Exception as ex:
+                            logger.error("Failed to record DELIVERY_UNCERTAIN in repository: %s", ex)
+                        break
+
+                    if ack.status == DeliveryStatus.SENT:
+                        msg_id = ack.message_id
                         logger.info(
                             "Delivered Telegram message [%s] to %s (id: %s, msg_id: %s)",
                             category.value,
-                            self.settings.get_masked_chat_id(),
+                            self.settings.get_masked_chat_id(target_chat),
                             notification_id,
                             msg_id,
                         )
                         if self.repository is not None:
-                            deliv_rec = TelegramDeliveryRecord(
-                                delivery_id=f"DELIV-{notification_id}",
-                                message_key=notification_id,
-                                recipient_role=self.settings.get_recipient_role(target_chat_id) or "AUTHORIZED_RECIPIENT",
-                                recipient_chat_id=target_chat_id,
-                                category=category,
-                                status=DeliveryStatus.SENT,
-                                attempt_count=attempt,
-                                max_attempts=max_attempts,
-                                payload={"message_id": msg_id},
-                                created_at=now,
-                                updated_at=now,
-                                sent_at=now,
-                            )
                             try:
-                                self.repository.record_telegram_delivery(deliv_rec)
+                                self._persist_outbox_outcome(
+                                    notification_id=notification_id,
+                                    recipient_role=recipient_role,
+                                    target_chat=target_chat,
+                                    category=category,
+                                    status=DeliveryStatus.SENT,
+                                    attempt_count=attempt,
+                                    max_attempts=max_attempts,
+                                    error_message=None,
+                                    now=now,
+                                    payload={"message_id": msg_id},
+                                    sent_at=now,
+                                )
                             except Exception as ex:
                                 logger.error("Post-send persistence failure in repository: %s", ex)
-                                return NotificationRecord(
+                                rec = NotificationRecord(
                                     notification_id=notification_id,
                                     story_id=story_id,
                                     update_id=update_id,
@@ -1054,7 +1604,15 @@ class TelegramNotificationChannel(NotificationChannel):
                                     error_message=f"Post-send persistence failure: Telegram accepted delivery (message_id: {msg_id}) but repository confirmation failed: {self._sanitize(str(ex))}. Requires reconciliation.",
                                     category=category,
                                 )
-                        return NotificationRecord(
+                                return self._record_outcome(
+                                    rec,
+                                    TelegramDispatchOutcome.DELIVERY_UNCERTAIN,
+                                    external_attempt_made=True,
+                                    confirmed_new_delivery=False,
+                                    recipient_chat_id=target_chat,
+                                    recipient_role=recipient_role,
+                                )
+                        rec = NotificationRecord(
                             notification_id=notification_id,
                             story_id=story_id,
                             update_id=update_id,
@@ -1067,10 +1625,18 @@ class TelegramNotificationChannel(NotificationChannel):
                             score=score,
                             category=category,
                         )
-                    else:
-                        last_error = self._sanitize(f"Telegram API response not ok: {resp_json}")
-                        final_status = DeliveryStatus.FAILED
-                        break
+                        return self._record_outcome(
+                            rec,
+                            TelegramDispatchOutcome.CONFIRMED_SENT,
+                            external_attempt_made=True,
+                            confirmed_new_delivery=True,
+                            recipient_chat_id=target_chat,
+                            recipient_role=recipient_role,
+                        )
+
+                    last_error = self._sanitize(f"Telegram API response not ok ({ack.reason})")
+                    final_status = DeliveryStatus.FAILED
+                    break
 
                 except httpx.TimeoutException as exc:
                     # Ambiguous network timeout: request may have reached Telegram before client timeout!
@@ -1079,24 +1645,20 @@ class TelegramNotificationChannel(NotificationChannel):
                     last_error = f"Ambiguous delivery timeout: {sanitized_exc}. Automatic retry skipped to prevent duplicate delivery."
                     logger.warning("Ambiguous timeout during Telegram delivery attempt %d: %s", attempt, last_error)
                     final_status = DeliveryStatus.DELIVERY_UNCERTAIN
-                    if self.repository is not None:
-                        deliv_rec = TelegramDeliveryRecord(
-                            delivery_id=f"DELIV-{notification_id}",
-                            message_key=notification_id,
-                            recipient_role=self.settings.get_recipient_role(target_chat_id) or "AUTHORIZED_RECIPIENT",
-                            recipient_chat_id=target_chat_id,
+                    try:
+                        self._persist_outbox_outcome(
+                            notification_id=notification_id,
+                            recipient_role=recipient_role,
+                            target_chat=target_chat,
                             category=category,
                             status=DeliveryStatus.DELIVERY_UNCERTAIN,
                             attempt_count=attempt,
                             max_attempts=max_attempts,
                             error_message=last_error,
-                            created_at=now,
-                            updated_at=now,
+                            now=now,
                         )
-                        try:
-                            self.repository.record_telegram_delivery(deliv_rec)
-                        except Exception as ex:
-                            logger.error("Failed to record DELIVERY_UNCERTAIN in repository: %s", ex)
+                    except Exception as ex:
+                        logger.error("Failed to record DELIVERY_UNCERTAIN in repository: %s", ex)
                     break
 
                 except httpx.TransportError as exc:
@@ -1106,34 +1668,66 @@ class TelegramNotificationChannel(NotificationChannel):
                     last_error = f"Ambiguous network transport interruption: {sanitized_exc}. Automatic retry skipped to prevent duplicate delivery."
                     logger.warning("Ambiguous transport error on attempt %d: %s", attempt, last_error)
                     final_status = DeliveryStatus.DELIVERY_UNCERTAIN
-                    if self.repository is not None:
-                        deliv_rec = TelegramDeliveryRecord(
-                            delivery_id=f"DELIV-{notification_id}",
-                            message_key=notification_id,
-                            recipient_role=self.settings.get_recipient_role(target_chat_id) or "AUTHORIZED_RECIPIENT",
-                            recipient_chat_id=target_chat_id,
+                    try:
+                        self._persist_outbox_outcome(
+                            notification_id=notification_id,
+                            recipient_role=recipient_role,
+                            target_chat=target_chat,
                             category=category,
                             status=DeliveryStatus.DELIVERY_UNCERTAIN,
                             attempt_count=attempt,
                             max_attempts=max_attempts,
                             error_message=last_error,
-                            created_at=now,
-                            updated_at=now,
+                            now=now,
                         )
-                        try:
-                            self.repository.record_telegram_delivery(deliv_rec)
-                        except Exception as ex:
-                            logger.error("Failed to record DELIVERY_UNCERTAIN in repository: %s", ex)
+                    except Exception as ex:
+                        logger.error("Failed to record DELIVERY_UNCERTAIN in repository: %s", ex)
                     break
 
                 except Exception as exc:
                     sanitized_exc = self._sanitize(str(exc))
-                    last_error = f"Unexpected delivery error: {sanitized_exc}"
-                    logger.error("Unexpected error delivering message: %s", last_error)
-                    final_status = DeliveryStatus.FAILED
+                    if post_invoked:
+                        last_error = f"Ambiguous post-dispatch exception: {sanitized_exc}. Automatic retry skipped."
+                        logger.warning("Ambiguous post-dispatch exception on attempt %d: %s", attempt, last_error)
+                        final_status = DeliveryStatus.DELIVERY_UNCERTAIN
+                        try:
+                            self._persist_outbox_outcome(
+                                notification_id=notification_id,
+                                recipient_role=recipient_role,
+                                target_chat=target_chat,
+                                category=category,
+                                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                                attempt_count=attempt,
+                                max_attempts=max_attempts,
+                                error_message=last_error,
+                                now=now,
+                            )
+                        except Exception as ex:
+                            logger.error("Failed to record DELIVERY_UNCERTAIN in repository: %s", ex)
+                    else:
+                        last_error = f"Unexpected pre-dispatch error: {sanitized_exc}"
+                        logger.error("Unexpected error before dispatching message: %s", last_error)
+                        final_status = DeliveryStatus.FAILED
                     break
 
-        return NotificationRecord(
+        sanitized_final_error = self._sanitize(last_error or "Delivery failed after retries")
+        if final_status == DeliveryStatus.FAILED and self.repository is not None:
+            try:
+                self._persist_outbox_outcome(
+                    notification_id=notification_id,
+                    recipient_role=recipient_role,
+                    target_chat=target_chat,
+                    category=category,
+                    status=DeliveryStatus.FAILED,
+                    attempt_count=max(1, attempts_made),
+                    max_attempts=max_attempts,
+                    error_message=sanitized_final_error,
+                    now=now,
+                )
+            except Exception as ex:
+                logger.error("Failed to record FAILED delivery in repository: %s", ex)
+
+        rec = NotificationRecord(
             notification_id=notification_id,
             story_id=story_id,
             update_id=update_id,
@@ -1144,8 +1738,21 @@ class TelegramNotificationChannel(NotificationChannel):
             message_text=message_text,
             headline_tr=headline_tr,
             score=score,
-            error_message=self._sanitize(last_error or "Delivery failed after retries"),
+            error_message=sanitized_final_error,
             category=category,
+        )
+        outcome = (
+            TelegramDispatchOutcome.DELIVERY_UNCERTAIN
+            if final_status == DeliveryStatus.DELIVERY_UNCERTAIN
+            else TelegramDispatchOutcome.FAILED_DELIVERY
+        )
+        return self._record_outcome(
+            rec,
+            outcome,
+            external_attempt_made=post_invoked,
+            confirmed_new_delivery=False,
+            recipient_chat_id=target_chat,
+            recipient_role=recipient_role,
         )
 
 
@@ -1158,13 +1765,16 @@ def run_one_shot_connectivity_test(
 ) -> dict[str, Any]:
     """Execute a dedicated one-shot Telegram connectivity test.
 
-    Guarantees:
+    Guarantees and boundaries:
     1. Zero RSS scanning, zero Gemini inference, zero background scheduling, zero outbox draining.
     2. Requires an explicitly configured private owner chat ID (settings.telegram_chat_id).
     3. Strictly enforces chat ID allowlist (settings.is_chat_id_allowed).
     4. Never automatically selects or queries getUpdates for recipient selection.
-    5. Allows exactly ONE sendMessage attempt (no automatic retries under any circumstance).
+    5. Allows at most ONE sendMessage attempt (no automatic retries under any circumstance).
     6. Masked bot token and chat ID in all returned diagnostics, logs, and errors.
+    7. Manual diagnostic helper only: maintains NO persistent ledger or repository outbox
+       and provides NO durable cross-invocation duplicate-delivery protection; preserves
+       historical ``SERVER_ERROR`` on HTTP 5xx for Phase 4A compatibility.
     """
     token_masked = settings.get_masked_telegram_token()
     chat_masked = settings.get_masked_chat_id()
@@ -1244,14 +1854,26 @@ def run_one_shot_connectivity_test(
         timeout=settings.http_timeout_seconds,
     )
 
+    post_invoked = False
     try:
         with http_client as cl:
+            post_invoked = True
             resp = cl.post(endpoint, json=payload)
 
             if resp.status_code == 200:
-                resp_json = resp.json()
-                if resp_json.get("ok"):
-                    msg_id = resp_json.get("result", {}).get("message_id")
+                resp_json: Any = None
+                parse_err: Optional[str] = None
+                try:
+                    resp_json = resp.json()
+                except Exception as parse_exc:
+                    parse_err = str(parse_exc)
+                ack = classify_telegram_send_response(
+                    resp.status_code,
+                    resp_json,
+                    json_parse_error=parse_err,
+                )
+                if ack.status == DeliveryStatus.SENT:
+                    msg_id = ack.message_id
                     return {
                         "status": "DELIVERY_SUCCESS",
                         "message": f"Telegram test message successfully delivered (message_id: {msg_id}).",
@@ -1261,19 +1883,33 @@ def run_one_shot_connectivity_test(
                         "masked_chat_id": chat_masked,
                         "masked_token": token_masked,
                     }
-                else:
+                if ack.status == DeliveryStatus.DELIVERY_UNCERTAIN:
                     return {
-                        "status": "DELIVERY_FAILED",
-                        "error": sanitize_telegram_text(f"Telegram API response not ok: {resp_json}", settings.telegram_bot_token),
+                        "status": "DELIVERY_UNCERTAIN",
+                        "error": sanitize_telegram_text(
+                            f"Ambiguous Telegram HTTP 200 acknowledgement: {ack.reason}. Message may have been accepted; automatic retry skipped.",
+                            settings.telegram_bot_token,
+                        ),
                         "attempt_made": True,
                         "attempts_count": 1,
                         "masked_chat_id": chat_masked,
                     }
+                return {
+                    "status": "DELIVERY_FAILED",
+                    "error": sanitize_telegram_text(
+                        f"Telegram API response not ok ({ack.reason})",
+                        settings.telegram_bot_token,
+                    ),
+                    "attempt_made": True,
+                    "attempts_count": 1,
+                    "masked_chat_id": chat_masked,
+                }
 
             if resp.status_code == 400:
                 desc = ""
                 try:
-                    desc = resp.json().get("description", "")
+                    err_json = resp.json()
+                    desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
                 except Exception:
                     desc = resp.text[:200]
                 return {
@@ -1284,15 +1920,31 @@ def run_one_shot_connectivity_test(
                     "masked_chat_id": chat_masked,
                 }
 
-            if resp.status_code == 403:
+            if resp.status_code in (401, 403):
                 desc = ""
                 try:
-                    desc = resp.json().get("description", "")
+                    err_json = resp.json()
+                    desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
                 except Exception:
                     desc = resp.text[:200]
                 return {
                     "status": "ACCESS_DENIED",
-                    "error": sanitize_telegram_text(f"Telegram access failure (HTTP 403): {desc}", settings.telegram_bot_token),
+                    "error": sanitize_telegram_text(f"Telegram access failure (HTTP {resp.status_code}): {desc}", settings.telegram_bot_token),
+                    "attempt_made": True,
+                    "attempts_count": 1,
+                    "masked_chat_id": chat_masked,
+                }
+
+            if resp.status_code == 404:
+                desc = ""
+                try:
+                    err_json = resp.json()
+                    desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
+                except Exception:
+                    desc = resp.text[:200]
+                return {
+                    "status": "DELIVERY_FAILED",
+                    "error": sanitize_telegram_text(f"Telegram endpoint or entity not found (HTTP 404): {desc}", settings.telegram_bot_token),
                     "attempt_made": True,
                     "attempts_count": 1,
                     "masked_chat_id": chat_masked,
@@ -1316,9 +1968,13 @@ def run_one_shot_connectivity_test(
                     "masked_chat_id": chat_masked,
                 }
 
+            ack_non_200 = classify_telegram_send_response(resp.status_code, None)
             return {
-                "status": "DELIVERY_FAILED",
-                "error": sanitize_telegram_text(f"Unexpected HTTP status {resp.status_code}: {resp.text[:200]}", settings.telegram_bot_token),
+                "status": "DELIVERY_UNCERTAIN",
+                "error": sanitize_telegram_text(
+                    f"Ambiguous Telegram non-200 outcome ({ack_non_200.reason}): {resp.text[:200]}. Message may have been accepted; manual check required.",
+                    settings.telegram_bot_token,
+                ),
                 "attempt_made": True,
                 "attempts_count": 1,
                 "masked_chat_id": chat_masked,
@@ -1344,11 +2000,19 @@ def run_one_shot_connectivity_test(
         }
     except Exception as exc:
         sanitized_exc = sanitize_telegram_text(str(exc), settings.telegram_bot_token)
+        if post_invoked:
+            return {
+                "status": "DELIVERY_UNCERTAIN",
+                "error": f"Ambiguous post-POST error during connectivity test: {sanitized_exc}. Message may have been accepted.",
+                "attempt_made": True,
+                "attempts_count": 1,
+                "masked_chat_id": chat_masked,
+            }
         return {
             "status": "UNEXPECTED_ERROR",
             "error": f"Unexpected error during connectivity test: {sanitized_exc}",
-            "attempt_made": True,
-            "attempts_count": 1,
+            "attempt_made": False,
+            "attempts_count": 0,
             "masked_chat_id": chat_masked,
         }
 
@@ -2167,13 +2831,25 @@ def deliver_one_shot_editorial_digest(
             "disable_web_page_preview": True,
         }
 
+        post_invoked = False
         try:
+            post_invoked = True
             resp = http_client.post(endpoint, json=payload)
 
             if resp.status_code == 200:
-                resp_json = resp.json()
-                if resp_json.get("ok"):
-                    msg_id = resp_json.get("result", {}).get("message_id")
+                resp_json: Any = None
+                parse_err: Optional[str] = None
+                try:
+                    resp_json = resp.json()
+                except Exception as parse_exc:
+                    parse_err = str(parse_exc)
+                ack = classify_telegram_send_response(
+                    resp.status_code,
+                    resp_json,
+                    json_parse_error=parse_err,
+                )
+                if ack.status == DeliveryStatus.SENT:
+                    msg_id = ack.message_id
                     persistence_failed = False
                     persistence_err = None
                     try:
@@ -2205,8 +2881,21 @@ def deliver_one_shot_editorial_digest(
                             "attempt_made": True,
                             "attempts_count": 1,
                         })
+                elif ack.status == DeliveryStatus.DELIVERY_UNCERTAIN:
+                    err_msg = sanitize_telegram_text(
+                        f"Ambiguous Telegram HTTP 200 acknowledgement: {ack.reason}. Automatic retry skipped to prevent duplicates.",
+                        settings.telegram_bot_token,
+                    )
+                    _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_UNCERTAIN", err_desc=err_msg)
+                    _record_public_result(r_role, r_masked, {
+                        "status": "DELIVERY_UNCERTAIN",
+                        "error": err_msg,
+                        "digest_hash": digest_hash,
+                        "attempt_made": True,
+                        "attempts_count": 1,
+                    })
                 else:
-                    err_msg = sanitize_telegram_text(f"Telegram API response not ok: {resp_json}", settings.telegram_bot_token)
+                    err_msg = sanitize_telegram_text(f"Telegram API response not ok ({ack.reason})", settings.telegram_bot_token)
                     _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_FAILED", err_desc=err_msg)
                     _record_public_result(r_role, r_masked, {
                         "status": "DELIVERY_FAILED",
@@ -2218,7 +2907,8 @@ def deliver_one_shot_editorial_digest(
             elif resp.status_code == 400:
                 desc = ""
                 try:
-                    desc = resp.json().get("description", "")
+                    err_json = resp.json()
+                    desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
                 except Exception:
                     desc = resp.text[:200]
                 err_msg = sanitize_telegram_text(f"Telegram request validation error (HTTP 400): {desc}", settings.telegram_bot_token)
@@ -2230,16 +2920,33 @@ def deliver_one_shot_editorial_digest(
                     "attempt_made": True,
                     "attempts_count": 1,
                 })
-            elif resp.status_code == 403:
+            elif resp.status_code in (401, 403):
                 desc = ""
                 try:
-                    desc = resp.json().get("description", "")
+                    err_json = resp.json()
+                    desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
                 except Exception:
                     desc = resp.text[:200]
-                err_msg = sanitize_telegram_text(f"Telegram access failure (HTTP 403): {desc}", settings.telegram_bot_token)
+                err_msg = sanitize_telegram_text(f"Telegram access failure (HTTP {resp.status_code}): {desc}", settings.telegram_bot_token)
                 _save_delivery_record(r_chat, r_role, r_masked, "ACCESS_DENIED", err_desc=err_msg)
                 _record_public_result(r_role, r_masked, {
                     "status": "ACCESS_DENIED",
+                    "error": err_msg,
+                    "digest_hash": digest_hash,
+                    "attempt_made": True,
+                    "attempts_count": 1,
+                })
+            elif resp.status_code == 404:
+                desc = ""
+                try:
+                    err_json = resp.json()
+                    desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
+                except Exception:
+                    desc = resp.text[:200]
+                err_msg = sanitize_telegram_text(f"Telegram endpoint or entity not found (HTTP 404): {desc}", settings.telegram_bot_token)
+                _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_FAILED", err_desc=err_msg)
+                _record_public_result(r_role, r_masked, {
+                    "status": "DELIVERY_FAILED",
                     "error": err_msg,
                     "digest_hash": digest_hash,
                     "attempt_made": True,
@@ -2255,8 +2962,8 @@ def deliver_one_shot_editorial_digest(
                     "attempt_made": True,
                     "attempts_count": 1,
                 })
-            elif resp.status_code >= 500:
-                err_msg = sanitize_telegram_text(f"Telegram server error (HTTP {resp.status_code}): {resp.text[:200]}", settings.telegram_bot_token)
+            elif resp.status_code == 408 or resp.status_code >= 500:
+                err_msg = sanitize_telegram_text(f"Telegram server or timeout error (HTTP {resp.status_code}): {resp.text[:200]}", settings.telegram_bot_token)
                 _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_UNCERTAIN", err_desc=err_msg)
                 _record_public_result(r_role, r_masked, {
                     "status": "DELIVERY_UNCERTAIN",
@@ -2266,10 +2973,14 @@ def deliver_one_shot_editorial_digest(
                     "attempts_count": 1,
                 })
             else:
-                err_msg = sanitize_telegram_text(f"Unexpected HTTP status {resp.status_code}: {resp.text[:200]}", settings.telegram_bot_token)
-                _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_FAILED", err_desc=err_msg)
+                ack_non_200 = classify_telegram_send_response(resp.status_code, None)
+                err_msg = sanitize_telegram_text(
+                    f"Ambiguous Telegram non-200 outcome ({ack_non_200.reason}): {resp.text[:200]}. Automatic retry skipped to prevent duplicates.",
+                    settings.telegram_bot_token,
+                )
+                _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_UNCERTAIN", err_desc=err_msg)
                 _record_public_result(r_role, r_masked, {
-                    "status": "DELIVERY_FAILED",
+                    "status": "DELIVERY_UNCERTAIN",
                     "error": err_msg,
                     "digest_hash": digest_hash,
                     "attempt_made": True,
@@ -2297,14 +3008,25 @@ def deliver_one_shot_editorial_digest(
             })
         except Exception as exc:
             sanitized_exc = sanitize_telegram_text(str(exc), settings.telegram_bot_token)
-            _save_delivery_record(r_chat, r_role, r_masked, "UNEXPECTED_ERROR", err_desc=sanitized_exc)
-            _record_public_result(r_role, r_masked, {
-                "status": "UNEXPECTED_ERROR",
-                "error": f"Unexpected error during digest delivery for {r_role}: {sanitized_exc}",
-                "digest_hash": digest_hash,
-                "attempt_made": True,
-                "attempts_count": 1,
-            })
+            if post_invoked:
+                err_msg = f"Ambiguous post-POST exception during digest delivery for {r_role}: {sanitized_exc}. Automatic retry skipped to prevent duplicates."
+                _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_UNCERTAIN", err_desc=err_msg)
+                _record_public_result(r_role, r_masked, {
+                    "status": "DELIVERY_UNCERTAIN",
+                    "error": err_msg,
+                    "digest_hash": digest_hash,
+                    "attempt_made": True,
+                    "attempts_count": 1,
+                })
+            else:
+                _save_delivery_record(r_chat, r_role, r_masked, "UNEXPECTED_ERROR", err_desc=sanitized_exc)
+                _record_public_result(r_role, r_masked, {
+                    "status": "UNEXPECTED_ERROR",
+                    "error": f"Unexpected error before digest POST for {r_role}: {sanitized_exc}",
+                    "digest_hash": digest_hash,
+                    "attempt_made": False,
+                    "attempts_count": 0,
+                })
 
     if should_close_client:
         try:

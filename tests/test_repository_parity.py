@@ -718,6 +718,189 @@ class RepositoryContractTestMixin:
         self.assertNotIn(art_score_60.id, pending_70_ids, "Candidate below threshold 7.0 is no longer pending")
         self.assertNotIn(art_exact_threshold.id, pending_70_ids, "Candidate below threshold 7.0 is no longer pending")
 
+    def test_held_notification_claim_recovery_and_stale_owner_parity(self):
+        """Contract parity: held claim lifecycle, expired lease -> DELIVERY_UNCERTAIN, stale-owner protection, and preview non-persistence."""
+        # 1. Preview notifications are never persisted durably
+        preview_rec = NotificationRecord(
+            notification_id="PARITY-PREVIEW-01",
+            story_id="STORY-PARITY-PREVIEW",
+            kind=EditorialKind.NEW,
+            channel="TELEGRAM",
+            sent_at=self.now,
+            status=DeliveryStatus.SENT,
+            message_text="Preview",
+            headline_tr="Preview",
+            score=90,
+            is_preview=True,
+        )
+        self.repo.record_notification(preview_rec)
+        self.assertFalse(self.repo.has_story_been_alerted("STORY-PARITY-PREVIEW"))
+
+        # 2. Held notification can be claimed, and competing/stale owners are blocked
+        held_rec = NotificationRecord(
+            notification_id="PARITY-HELD-01",
+            story_id="STORY-PARITY-HELD",
+            kind=EditorialKind.NEW,
+            channel="TELEGRAM",
+            sent_at=self.now,
+            status=DeliveryStatus.HELD_QUIET_HOURS,
+            message_text="Held",
+            headline_tr="Held",
+            score=91,
+        )
+        self.repo.record_notification(held_rec)
+
+        self.assertTrue(
+            self.repo.claim_notification_for_dispatch(
+                notification_id=held_rec.notification_id,
+                story_id=held_rec.story_id,
+                kind=held_rec.kind,
+                headline_tr=held_rec.headline_tr,
+                score=held_rec.score,
+                message_text=held_rec.message_text,
+                worker_id="worker-1",
+                lease_seconds=60,
+                now=self.now,
+            )
+        )
+        # Competing worker and same worker cannot reclaim DISPATCHING
+        self.assertFalse(
+            self.repo.claim_notification_for_dispatch(
+                notification_id=held_rec.notification_id,
+                story_id=held_rec.story_id,
+                kind=held_rec.kind,
+                headline_tr=held_rec.headline_tr,
+                score=held_rec.score,
+                message_text=held_rec.message_text,
+                worker_id="worker-2",
+                lease_seconds=60,
+                now=self.now,
+            )
+        )
+        # Wrong worker cannot finalize
+        self.assertFalse(
+            self.repo.mark_notification_delivered(
+                held_rec.notification_id,
+                self.now,
+                worker_id="worker-2",
+                now=self.now,
+            )
+        )
+        # Stale owner after expiry cannot finalize as SENT or downgrade to FAILED
+        t_expired = self.now + timedelta(seconds=120)
+        self.assertFalse(
+            self.repo.mark_notification_delivered(
+                held_rec.notification_id,
+                t_expired,
+                worker_id="worker-1",
+                now=t_expired,
+            )
+        )
+        self.assertFalse(
+            self.repo.record_notification_failure(
+                held_rec.notification_id,
+                "stale",
+                status=DeliveryStatus.FAILED,
+                worker_id="worker-1",
+                now=t_expired,
+            )
+        )
+        # Recovery moves expired lease to DELIVERY_UNCERTAIN and blocks subsequent reclaim
+        self.assertEqual(self.repo.recover_expired_dispatch_claims(now=t_expired), 1)
+        self.assertTrue(self.repo.has_story_been_alerted(held_rec.story_id))
+        self.assertFalse(
+            self.repo.claim_notification_for_dispatch(
+                notification_id=held_rec.notification_id,
+                story_id=held_rec.story_id,
+                kind=held_rec.kind,
+                headline_tr=held_rec.headline_tr,
+                score=held_rec.score,
+                message_text=held_rec.message_text,
+                worker_id="worker-3",
+                lease_seconds=60,
+                now=t_expired,
+            )
+        )
+        self.assertFalse(self.repo.mark_notification_delivered(held_rec.notification_id, t_expired))
+        self.assertFalse(self.repo.record_notification_failure(held_rec.notification_id, "downgrade"))
+
+    def test_ownerless_finalization_bypass_closed_and_expected_status_reconciliation_parity(self):
+        """Contract parity: ownerless finalization cannot touch DISPATCHING (active or expired), and expected_status reconciles held safely."""
+        t0 = self.now
+        t_active = t0 + timedelta(seconds=15)
+        t_exp = t0 + timedelta(seconds=180)
+        cid = f"PARITY-OWNERLESS-{type(self.repo).__name__}"
+        self.assertTrue(
+            self.repo.claim_notification_for_dispatch(
+                notification_id=cid,
+                story_id=f"STORY-{cid}",
+                kind=EditorialKind.NEW,
+                headline_tr="Parity",
+                score=90,
+                message_text="Msg",
+                worker_id="worker-a",
+                lease_seconds=60,
+                now=t0,
+            )
+        )
+        # Ownerless attempts on active and expired DISPATCHING fail
+        for check_time in (t_active, t_exp):
+            self.assertFalse(self.repo.mark_notification_delivered(cid, check_time, now=check_time))
+            for st in (DeliveryStatus.FAILED, DeliveryStatus.HELD_QUIET_HOURS, DeliveryStatus.DELIVERY_UNCERTAIN):
+                self.assertFalse(self.repo.record_notification_failure(cid, "ownerless", status=st, now=check_time))
+
+        # Wrong owner fails
+        self.assertFalse(self.repo.mark_notification_delivered(cid, t_active, worker_id="worker-b", now=t_active))
+
+        # Stale owner non-uncertainty finalization fails; uncertainty latching succeeds for owner
+        self.assertFalse(self.repo.mark_notification_delivered(cid, t_exp, worker_id="worker-a", now=t_exp))
+        self.assertTrue(
+            self.repo.record_notification_failure(
+                cid,
+                "expired uncertainty latch",
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                worker_id="worker-a",
+                now=t_exp,
+            )
+        )
+
+        # Atomic expected_status=HELD_QUIET_HOURS reconciliation works when held, rejected once claimed
+        hid = f"PARITY-HELD-RACE-{type(self.repo).__name__}"
+        held = NotificationRecord(
+            notification_id=hid,
+            story_id=f"STORY-{hid}",
+            kind=EditorialKind.NEW,
+            channel="TELEGRAM",
+            sent_at=t0,
+            status=DeliveryStatus.HELD_QUIET_HOURS,
+            message_text="Held",
+            headline_tr="Held",
+            score=90,
+        )
+        self.repo.record_notification(held)
+        self.assertTrue(
+            self.repo.claim_notification_for_dispatch(
+                notification_id=hid,
+                story_id=held.story_id,
+                kind=held.kind,
+                headline_tr=held.headline_tr,
+                score=held.score,
+                message_text=held.message_text,
+                worker_id="worker-c",
+                lease_seconds=60,
+                now=t0,
+            )
+        )
+        self.assertFalse(
+            self.repo.mark_notification_delivered(
+                hid,
+                t_active,
+                now=t_active,
+                expected_status=DeliveryStatus.HELD_QUIET_HOURS,
+            )
+        )
+        self.assertTrue(self.repo.mark_notification_delivered(hid, t_active, worker_id="worker-c", now=t_active))
+
 
     def test_delivery_uncertain_record_replay_idempotency_and_preservation(self):
         """Verifies record_telegram_delivery replay on DELIVERY_UNCERTAIN is a safe no-op preserving all fields."""
@@ -1436,3 +1619,44 @@ class TestTursoRepositoryParity(unittest.TestCase, RepositoryContractTestMixin):
             mutating_calls, [],
             f"claim_telegram_delivery on DELIVERY_UNCERTAIN must not send mutating SQL to Turso, sent: {mutating_calls}"
         )
+
+    def test_turso_notification_claim_on_non_claimable_executes_zero_mutating_sql(self):
+        """Verifies claim_notification_for_dispatch executes zero mutating SQL on SENT, DELIVERY_UNCERTAIN, or DISPATCHING."""
+        mutating_keywords = ("INSERT", "UPDATE", "DELETE", "REPLACE")
+        for idx, st in enumerate((DeliveryStatus.SENT, DeliveryStatus.DELIVERY_UNCERTAIN, DeliveryStatus.DISPATCHING)):
+            notif_id = f"turso-notif-noclaim-{idx}"
+            self.repo.record_notification(
+                NotificationRecord(
+                    notification_id=notif_id,
+                    story_id=f"story-noclaim-{idx}",
+                    kind=EditorialKind.NEW,
+                    channel="TELEGRAM",
+                    sent_at=self.now,
+                    status=st,
+                    message_text="Msg",
+                    headline_tr="Title",
+                    score=90,
+                )
+            )
+            self.executed_statements.clear()
+            claimed = self.repo.claim_notification_for_dispatch(
+                notification_id=notif_id,
+                story_id=f"story-noclaim-{idx}",
+                kind=EditorialKind.NEW,
+                headline_tr="Title",
+                score=90,
+                message_text="Msg",
+                worker_id="worker-turso-check",
+                lease_seconds=180,
+                now=self.now,
+            )
+            self.assertFalse(claimed)
+            mutating_calls = [
+                sql for sql in self.executed_statements
+                if any(sql.upper().startswith(kw) for kw in mutating_keywords)
+            ]
+            self.assertEqual(
+                mutating_calls,
+                [],
+                f"claim_notification_for_dispatch on {st.value} must send zero mutating SQL, sent: {mutating_calls}",
+            )
