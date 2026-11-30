@@ -1,5 +1,6 @@
 """Tests for notification formatters and Telegram channel."""
 import json
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -21,8 +22,12 @@ from efso_radar.notifications.formatters import format_telegram_alert
 from efso_radar.notifications.telegram import (
     TelegramDispatchOutcome,
     TelegramNotificationChannel,
+    deliver_one_shot_editorial_digest,
+    run_one_shot_connectivity_test,
 )
 from efso_radar.repositories.sqlite import SqliteStateRepository
+from efso_radar.repositories.turso import TursoStateRepository
+from tests.test_repository_parity import create_mock_hrana_transport
 
 
 class TestNotifications(unittest.TestCase):
@@ -421,6 +426,284 @@ class TestNotifications(unittest.TestCase):
             self.assertEqual(rec_dup.status, DeliveryStatus.SENT)
             self.assertEqual(ch_ok_reopened.last_dispatch_result.outcome, TelegramDispatchOutcome.DUPLICATE_ALREADY_SENT)
             self.assertFalse(ch_ok_reopened.last_dispatch_result.confirmed_new_delivery)
+
+    def test_one_shot_editorial_digest_ambiguous_outcomes_json_ledger_and_repositories(self):
+        """One-shot digest classifies 408, 202, malformed 200, and post-POST exceptions as DELIVERY_UNCERTAIN and blocks resend on JSON ledger & repo paths."""
+        admin_chat = "1110000001"
+        editor_chat = "2220000002"
+        bot_token = "123456:SYNTHETIC-ONESHOT-TOKEN"
+        base_settings = Settings(
+            telegram_bot_token=bot_token,
+            telegram_chat_id=admin_chat,
+            telegram_primary_editor_chat_id=editor_chat,
+            telegram_allowed_chat_ids=[admin_chat, editor_chat],
+            telegram_delivery_enabled=True,
+        )
+        masked_editor = base_settings.get_masked_chat_id(editor_chat)
+
+        def make_assessments(tag: str) -> list[EditorialAssessment]:
+            items = []
+            for idx in range(3):
+                art = Article.create(f"OneShot {tag} {idx}", f"https://example.invalid/{tag}-{idx}", "Kaynak", self.now)
+                items.append(
+                    EditorialAssessment(
+                        article_ids=[art.id],
+                        score=92 - idx,
+                        kind=EditorialKind.NEW,
+                        headline_tr=f"Bülten Haber {tag} {idx}",
+                        cover_title_tr=f"KAPAK {tag} {idx}",
+                        caption_idea_tr="Özet",
+                        why_efso_tr="Test",
+                        suggested_format=SuggestedFormat.POST,
+                        category=StoryCategory.YERLI,
+                        supporting_articles=[art],
+                    )
+                )
+            return items
+
+        class RaisingJsonResponse(httpx.Response):
+            def json(self):
+                raise RuntimeError("unexpected post-POST response decode failure")
+
+        ambiguous_handlers = [
+            ("http_408", lambda req: httpx.Response(408, json={"ok": False, "error_code": 408, "description": "Request Timeout"})),
+            ("http_202_accepted", lambda req: httpx.Response(202, json={"ok": True, "result": {"message_id": 123}})),
+            ("malformed_200_missing_result", lambda req: httpx.Response(200, json={"ok": True})),
+            ("malformed_200_ok_str_false", lambda req: httpx.Response(200, json={"ok": "false", "result": {"message_id": 1}})),
+            ("post_post_unexpected_exc", lambda req: RaisingJsonResponse(200, content=b"{}")),
+        ]
+
+        # 1. Legacy initialized JSON ledger path (repository=None) + reload replay check
+        for label, handler in ambiguous_handlers:
+            with self.subTest(mode="json_ledger", case=label):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    ledger_path = Path(tmpdir) / "oneshot_ledger.json"
+                    ledger_path.write_text(json.dumps({"deliveries": {}}), encoding="utf-8")
+                    items = make_assessments(f"json-{label}")
+                    calls: list[httpx.Request] = []
+
+                    res1 = deliver_one_shot_editorial_digest(
+                        settings=base_settings,
+                        assessments=items,
+                        dry_run=False,
+                        ledger_path=ledger_path,
+                        transport=httpx.MockTransport(lambda req, h=handler, c=calls: (c.append(req), h(req))[1]),
+                        target_recipient_role="PRIMARY_EDITOR",
+                        repository=None,
+                        timestamp=self.now,
+                    )
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(res1["status"], "DELIVERY_UNCERTAIN")
+                    self.assertTrue(res1["attempt_made"])
+                    self.assertEqual(res1["attempts_count"], 1)
+                    self.assertEqual(res1["masked_chat_id"], masked_editor)
+                    self.assertNotIn(editor_chat, json.dumps(res1))
+                    self.assertNotIn(bot_token, json.dumps(res1))
+
+                    reloaded_ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+                    can_key = f"{editor_chat}:{res1['canonical_outbox_key']}"
+                    self.assertEqual(reloaded_ledger["deliveries"][can_key]["status"], "DELIVERY_UNCERTAIN")
+
+                    # Second invocation against reloaded JSON ledger makes 0 HTTP requests
+                    res2 = deliver_one_shot_editorial_digest(
+                        settings=base_settings,
+                        assessments=items,
+                        dry_run=False,
+                        ledger_path=ledger_path,
+                        transport=httpx.MockTransport(
+                            lambda req, c=calls: (c.append(req), httpx.Response(200, json={"ok": True, "result": {"message_id": 999}}))[1]
+                        ),
+                        target_recipient_role="PRIMARY_EDITOR",
+                        repository=None,
+                        timestamp=self.now,
+                    )
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(res2["status"], "DUPLICATE_DELIVERY_PREVENTED")
+                    self.assertFalse(res2["attempt_made"])
+                    self.assertEqual(res2["attempts_count"], 0)
+                    self.assertNotIn(editor_chat, json.dumps(res2))
+
+        # 2. Repository-backed paths (SQLite and mock-Hrana Turso) + reconstruction replay check
+        for backend in ("sqlite", "turso"):
+            for label, handler in ambiguous_handlers:
+                with self.subTest(mode=backend, case=label):
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        conn = sqlite3.connect(":memory:") if backend == "turso" else None
+                        hrana = create_mock_hrana_transport(conn) if conn is not None else None
+                        db_path = Path(tmpdir) / "oneshot_repo.db"
+                        try:
+                            if backend == "sqlite":
+                                repo1 = SqliteStateRepository(db_path)
+                            else:
+                                repo1 = TursoStateRepository(
+                                    database_url="libsql://efso-test.turso.io",
+                                    auth_token="mock-turso-token",
+                                    transport=hrana,
+                                    init_schema=True,
+                                )
+
+                            items = make_assessments(f"{backend}-{label}")
+                            calls: list[httpx.Request] = []
+                            res1 = deliver_one_shot_editorial_digest(
+                                settings=base_settings,
+                                assessments=items,
+                                dry_run=False,
+                                ledger_path=Path(tmpdir) / "ephemeral_1.json",
+                                transport=httpx.MockTransport(lambda req, h=handler, c=calls: (c.append(req), h(req))[1]),
+                                target_recipient_role="PRIMARY_EDITOR",
+                                repository=repo1,
+                                timestamp=self.now,
+                            )
+                            self.assertEqual(len(calls), 1)
+                            self.assertEqual(res1["status"], "DELIVERY_UNCERTAIN")
+                            self.assertTrue(res1["attempt_made"])
+                            self.assertEqual(res1["attempts_count"], 1)
+                            self.assertEqual(res1["masked_chat_id"], masked_editor)
+                            self.assertNotIn(editor_chat, json.dumps(res1))
+                            self.assertNotIn(bot_token, json.dumps(res1))
+
+                            outbox = repo1.get_telegram_delivery(editor_chat, res1["canonical_outbox_key"])
+                            self.assertIsNotNone(outbox)
+                            self.assertEqual(outbox.status, DeliveryStatus.DELIVERY_UNCERTAIN)
+
+                            # Reconstruct repository + fresh empty ledger path -> 0 additional HTTP requests
+                            if backend == "sqlite":
+                                repo2 = SqliteStateRepository(db_path)
+                            else:
+                                repo2 = TursoStateRepository(
+                                    database_url="libsql://efso-test.turso.io",
+                                    auth_token="mock-turso-token",
+                                    transport=hrana,
+                                    init_schema=False,
+                                )
+                            empty_ledger2 = Path(tmpdir) / "ephemeral_2_empty.json"
+                            empty_ledger2.write_text(json.dumps({"deliveries": {}}), encoding="utf-8")
+                            res2 = deliver_one_shot_editorial_digest(
+                                settings=base_settings,
+                                assessments=items,
+                                dry_run=False,
+                                ledger_path=empty_ledger2,
+                                transport=httpx.MockTransport(
+                                    lambda req, c=calls: (c.append(req), httpx.Response(200, json={"ok": True, "result": {"message_id": 999}}))[1]
+                                ),
+                                target_recipient_role="PRIMARY_EDITOR",
+                                repository=repo2,
+                                timestamp=self.now,
+                            )
+                            self.assertEqual(len(calls), 1)
+                            self.assertEqual(res2["status"], "DUPLICATE_DELIVERY_PREVENTED")
+                            self.assertFalse(res2["attempt_made"])
+                            self.assertEqual(res2["attempts_count"], 0)
+                            self.assertNotIn(editor_chat, json.dumps(res2))
+                        finally:
+                            if conn is not None:
+                                conn.close()
+
+        # 3. Deterministic rejection & valid success controls on one-shot digest (JSON ledger & SQLite)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rej_ledger = Path(tmpdir) / "rej_ledger.json"
+            rej_ledger.write_text(json.dumps({"deliveries": {}}), encoding="utf-8")
+            rej_repo = SqliteStateRepository(Path(tmpdir) / "rej.db")
+            rej_items = make_assessments("reject-ctrl")
+            rej_calls: list[httpx.Request] = []
+            res_rej = deliver_one_shot_editorial_digest(
+                settings=base_settings,
+                assessments=rej_items,
+                dry_run=False,
+                ledger_path=rej_ledger,
+                transport=httpx.MockTransport(
+                    lambda req: (
+                        rej_calls.append(req),
+                        httpx.Response(403, json={"ok": False, "description": "Forbidden: bot blocked"}),
+                    )[1]
+                ),
+                target_recipient_role="PRIMARY_EDITOR",
+                repository=rej_repo,
+                timestamp=self.now,
+            )
+            self.assertEqual(len(rej_calls), 1)
+            self.assertEqual(res_rej["status"], "ACCESS_DENIED")
+            self.assertEqual(res_rej["attempts_count"], 1)
+            self.assertEqual(rej_repo.get_telegram_delivery(editor_chat, res_rej["canonical_outbox_key"]).status, DeliveryStatus.FAILED)
+
+            ok_ledger = Path(tmpdir) / "ok_ledger.json"
+            ok_ledger.write_text(json.dumps({"deliveries": {}}), encoding="utf-8")
+            ok_repo = SqliteStateRepository(Path(tmpdir) / "ok.db")
+            ok_items = make_assessments("success-ctrl")
+            ok_calls: list[httpx.Request] = []
+            res_ok = deliver_one_shot_editorial_digest(
+                settings=base_settings,
+                assessments=ok_items,
+                dry_run=False,
+                ledger_path=ok_ledger,
+                transport=httpx.MockTransport(
+                    lambda req: (
+                        ok_calls.append(req),
+                        httpx.Response(200, json={"ok": True, "result": {"message_id": 7777}}),
+                    )[1]
+                ),
+                target_recipient_role="PRIMARY_EDITOR",
+                repository=ok_repo,
+                timestamp=self.now,
+            )
+            self.assertEqual(len(ok_calls), 1)
+            self.assertEqual(res_ok["status"], "DELIVERY_SUCCESS")
+            self.assertEqual(res_ok["message_id"], 7777)
+            self.assertEqual(ok_repo.get_telegram_delivery(editor_chat, res_ok["canonical_outbox_key"]).status, DeliveryStatus.SENT)
+
+            ok_repo_reopened = SqliteStateRepository(Path(tmpdir) / "ok.db")
+            empty_ok_ledger2 = Path(tmpdir) / "ok_empty2.json"
+            empty_ok_ledger2.write_text(json.dumps({"deliveries": {}}), encoding="utf-8")
+            res_ok_dup = deliver_one_shot_editorial_digest(
+                settings=base_settings,
+                assessments=ok_items,
+                dry_run=False,
+                ledger_path=empty_ok_ledger2,
+                transport=httpx.MockTransport(
+                    lambda req: (
+                        ok_calls.append(req),
+                        httpx.Response(200, json={"ok": True, "result": {"message_id": 8888}}),
+                    )[1]
+                ),
+                target_recipient_role="PRIMARY_EDITOR",
+                repository=ok_repo_reopened,
+                timestamp=self.now,
+            )
+            self.assertEqual(len(ok_calls), 1)
+            self.assertEqual(res_ok_dup["status"], "DUPLICATE_DELIVERY_PREVENTED")
+            self.assertFalse(res_ok_dup["attempt_made"])
+
+    def test_connectivity_helper_strict_ack_and_legacy_server_error_contract(self):
+        """Connectivity helper returns DELIVERY_UNCERTAIN on 408/202/malformed 200 while preserving historical HTTP 500 SERVER_ERROR."""
+        admin_chat = "1110000001"
+        settings = Settings(
+            telegram_bot_token="123456:SYNTHETIC-CONN-TOKEN",
+            telegram_chat_id=admin_chat,
+            telegram_allowed_chat_ids=[admin_chat],
+            telegram_delivery_enabled=True,
+        )
+        cases = [
+            ("http_408", 408, {"ok": False, "error_code": 408, "description": "Timeout"}, "DELIVERY_UNCERTAIN"),
+            ("http_202", 202, {"ok": True, "result": {"message_id": 1}}, "DELIVERY_UNCERTAIN"),
+            ("malformed_200", 200, {"ok": True}, "DELIVERY_UNCERTAIN"),
+            ("http_500_compat", 500, {"ok": False, "description": "Server Error"}, "SERVER_ERROR"),
+            ("http_200_valid", 200, {"ok": True, "result": {"message_id": 4321}}, "DELIVERY_SUCCESS"),
+        ]
+        for label, status_code, body, expected_status in cases:
+            with self.subTest(case=label):
+                calls: list[httpx.Request] = []
+                res = run_one_shot_connectivity_test(
+                    settings,
+                    transport=httpx.MockTransport(
+                        lambda req, sc=status_code, b=body, c=calls: (c.append(req), httpx.Response(sc, json=b))[1]
+                    ),
+                    dry_run=False,
+                )
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(res["status"], expected_status)
+                self.assertTrue(res["attempt_made"])
+                self.assertEqual(res["attempts_count"], 1)
+                self.assertNotIn(admin_chat, json.dumps(res))
 
 
 if __name__ == "__main__":

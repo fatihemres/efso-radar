@@ -1765,13 +1765,16 @@ def run_one_shot_connectivity_test(
 ) -> dict[str, Any]:
     """Execute a dedicated one-shot Telegram connectivity test.
 
-    Guarantees:
+    Guarantees and boundaries:
     1. Zero RSS scanning, zero Gemini inference, zero background scheduling, zero outbox draining.
     2. Requires an explicitly configured private owner chat ID (settings.telegram_chat_id).
     3. Strictly enforces chat ID allowlist (settings.is_chat_id_allowed).
     4. Never automatically selects or queries getUpdates for recipient selection.
-    5. Allows exactly ONE sendMessage attempt (no automatic retries under any circumstance).
+    5. Allows at most ONE sendMessage attempt (no automatic retries under any circumstance).
     6. Masked bot token and chat ID in all returned diagnostics, logs, and errors.
+    7. Manual diagnostic helper only: maintains NO persistent ledger or repository outbox
+       and provides NO durable cross-invocation duplicate-delivery protection; preserves
+       historical ``SERVER_ERROR`` on HTTP 5xx for Phase 4A compatibility.
     """
     token_masked = settings.get_masked_telegram_token()
     chat_masked = settings.get_masked_chat_id()
@@ -1851,8 +1854,10 @@ def run_one_shot_connectivity_test(
         timeout=settings.http_timeout_seconds,
     )
 
+    post_invoked = False
     try:
         with http_client as cl:
+            post_invoked = True
             resp = cl.post(endpoint, json=payload)
 
             if resp.status_code == 200:
@@ -1903,7 +1908,8 @@ def run_one_shot_connectivity_test(
             if resp.status_code == 400:
                 desc = ""
                 try:
-                    desc = resp.json().get("description", "")
+                    err_json = resp.json()
+                    desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
                 except Exception:
                     desc = resp.text[:200]
                 return {
@@ -1914,15 +1920,31 @@ def run_one_shot_connectivity_test(
                     "masked_chat_id": chat_masked,
                 }
 
-            if resp.status_code == 403:
+            if resp.status_code in (401, 403):
                 desc = ""
                 try:
-                    desc = resp.json().get("description", "")
+                    err_json = resp.json()
+                    desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
                 except Exception:
                     desc = resp.text[:200]
                 return {
                     "status": "ACCESS_DENIED",
-                    "error": sanitize_telegram_text(f"Telegram access failure (HTTP 403): {desc}", settings.telegram_bot_token),
+                    "error": sanitize_telegram_text(f"Telegram access failure (HTTP {resp.status_code}): {desc}", settings.telegram_bot_token),
+                    "attempt_made": True,
+                    "attempts_count": 1,
+                    "masked_chat_id": chat_masked,
+                }
+
+            if resp.status_code == 404:
+                desc = ""
+                try:
+                    err_json = resp.json()
+                    desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
+                except Exception:
+                    desc = resp.text[:200]
+                return {
+                    "status": "DELIVERY_FAILED",
+                    "error": sanitize_telegram_text(f"Telegram endpoint or entity not found (HTTP 404): {desc}", settings.telegram_bot_token),
                     "attempt_made": True,
                     "attempts_count": 1,
                     "masked_chat_id": chat_masked,
@@ -1946,9 +1968,13 @@ def run_one_shot_connectivity_test(
                     "masked_chat_id": chat_masked,
                 }
 
+            ack_non_200 = classify_telegram_send_response(resp.status_code, None)
             return {
-                "status": "DELIVERY_FAILED",
-                "error": sanitize_telegram_text(f"Unexpected HTTP status {resp.status_code}: {resp.text[:200]}", settings.telegram_bot_token),
+                "status": "DELIVERY_UNCERTAIN",
+                "error": sanitize_telegram_text(
+                    f"Ambiguous Telegram non-200 outcome ({ack_non_200.reason}): {resp.text[:200]}. Message may have been accepted; manual check required.",
+                    settings.telegram_bot_token,
+                ),
                 "attempt_made": True,
                 "attempts_count": 1,
                 "masked_chat_id": chat_masked,
@@ -1974,11 +2000,19 @@ def run_one_shot_connectivity_test(
         }
     except Exception as exc:
         sanitized_exc = sanitize_telegram_text(str(exc), settings.telegram_bot_token)
+        if post_invoked:
+            return {
+                "status": "DELIVERY_UNCERTAIN",
+                "error": f"Ambiguous post-POST error during connectivity test: {sanitized_exc}. Message may have been accepted.",
+                "attempt_made": True,
+                "attempts_count": 1,
+                "masked_chat_id": chat_masked,
+            }
         return {
             "status": "UNEXPECTED_ERROR",
             "error": f"Unexpected error during connectivity test: {sanitized_exc}",
-            "attempt_made": True,
-            "attempts_count": 1,
+            "attempt_made": False,
+            "attempts_count": 0,
             "masked_chat_id": chat_masked,
         }
 
@@ -2797,7 +2831,9 @@ def deliver_one_shot_editorial_digest(
             "disable_web_page_preview": True,
         }
 
+        post_invoked = False
         try:
+            post_invoked = True
             resp = http_client.post(endpoint, json=payload)
 
             if resp.status_code == 200:
@@ -2871,7 +2907,8 @@ def deliver_one_shot_editorial_digest(
             elif resp.status_code == 400:
                 desc = ""
                 try:
-                    desc = resp.json().get("description", "")
+                    err_json = resp.json()
+                    desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
                 except Exception:
                     desc = resp.text[:200]
                 err_msg = sanitize_telegram_text(f"Telegram request validation error (HTTP 400): {desc}", settings.telegram_bot_token)
@@ -2883,16 +2920,33 @@ def deliver_one_shot_editorial_digest(
                     "attempt_made": True,
                     "attempts_count": 1,
                 })
-            elif resp.status_code == 403:
+            elif resp.status_code in (401, 403):
                 desc = ""
                 try:
-                    desc = resp.json().get("description", "")
+                    err_json = resp.json()
+                    desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
                 except Exception:
                     desc = resp.text[:200]
-                err_msg = sanitize_telegram_text(f"Telegram access failure (HTTP 403): {desc}", settings.telegram_bot_token)
+                err_msg = sanitize_telegram_text(f"Telegram access failure (HTTP {resp.status_code}): {desc}", settings.telegram_bot_token)
                 _save_delivery_record(r_chat, r_role, r_masked, "ACCESS_DENIED", err_desc=err_msg)
                 _record_public_result(r_role, r_masked, {
                     "status": "ACCESS_DENIED",
+                    "error": err_msg,
+                    "digest_hash": digest_hash,
+                    "attempt_made": True,
+                    "attempts_count": 1,
+                })
+            elif resp.status_code == 404:
+                desc = ""
+                try:
+                    err_json = resp.json()
+                    desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
+                except Exception:
+                    desc = resp.text[:200]
+                err_msg = sanitize_telegram_text(f"Telegram endpoint or entity not found (HTTP 404): {desc}", settings.telegram_bot_token)
+                _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_FAILED", err_desc=err_msg)
+                _record_public_result(r_role, r_masked, {
+                    "status": "DELIVERY_FAILED",
                     "error": err_msg,
                     "digest_hash": digest_hash,
                     "attempt_made": True,
@@ -2908,8 +2962,8 @@ def deliver_one_shot_editorial_digest(
                     "attempt_made": True,
                     "attempts_count": 1,
                 })
-            elif resp.status_code >= 500:
-                err_msg = sanitize_telegram_text(f"Telegram server error (HTTP {resp.status_code}): {resp.text[:200]}", settings.telegram_bot_token)
+            elif resp.status_code == 408 or resp.status_code >= 500:
+                err_msg = sanitize_telegram_text(f"Telegram server or timeout error (HTTP {resp.status_code}): {resp.text[:200]}", settings.telegram_bot_token)
                 _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_UNCERTAIN", err_desc=err_msg)
                 _record_public_result(r_role, r_masked, {
                     "status": "DELIVERY_UNCERTAIN",
@@ -2919,10 +2973,14 @@ def deliver_one_shot_editorial_digest(
                     "attempts_count": 1,
                 })
             else:
-                err_msg = sanitize_telegram_text(f"Unexpected HTTP status {resp.status_code}: {resp.text[:200]}", settings.telegram_bot_token)
-                _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_FAILED", err_desc=err_msg)
+                ack_non_200 = classify_telegram_send_response(resp.status_code, None)
+                err_msg = sanitize_telegram_text(
+                    f"Ambiguous Telegram non-200 outcome ({ack_non_200.reason}): {resp.text[:200]}. Automatic retry skipped to prevent duplicates.",
+                    settings.telegram_bot_token,
+                )
+                _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_UNCERTAIN", err_desc=err_msg)
                 _record_public_result(r_role, r_masked, {
-                    "status": "DELIVERY_FAILED",
+                    "status": "DELIVERY_UNCERTAIN",
                     "error": err_msg,
                     "digest_hash": digest_hash,
                     "attempt_made": True,
@@ -2950,14 +3008,25 @@ def deliver_one_shot_editorial_digest(
             })
         except Exception as exc:
             sanitized_exc = sanitize_telegram_text(str(exc), settings.telegram_bot_token)
-            _save_delivery_record(r_chat, r_role, r_masked, "UNEXPECTED_ERROR", err_desc=sanitized_exc)
-            _record_public_result(r_role, r_masked, {
-                "status": "UNEXPECTED_ERROR",
-                "error": f"Unexpected error during digest delivery for {r_role}: {sanitized_exc}",
-                "digest_hash": digest_hash,
-                "attempt_made": True,
-                "attempts_count": 1,
-            })
+            if post_invoked:
+                err_msg = f"Ambiguous post-POST exception during digest delivery for {r_role}: {sanitized_exc}. Automatic retry skipped to prevent duplicates."
+                _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_UNCERTAIN", err_desc=err_msg)
+                _record_public_result(r_role, r_masked, {
+                    "status": "DELIVERY_UNCERTAIN",
+                    "error": err_msg,
+                    "digest_hash": digest_hash,
+                    "attempt_made": True,
+                    "attempts_count": 1,
+                })
+            else:
+                _save_delivery_record(r_chat, r_role, r_masked, "UNEXPECTED_ERROR", err_desc=sanitized_exc)
+                _record_public_result(r_role, r_masked, {
+                    "status": "UNEXPECTED_ERROR",
+                    "error": f"Unexpected error before digest POST for {r_role}: {sanitized_exc}",
+                    "digest_hash": digest_hash,
+                    "attempt_made": False,
+                    "attempts_count": 0,
+                })
 
     if should_close_client:
         try:
