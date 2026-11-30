@@ -49,6 +49,12 @@ from efso_radar.repositories.turso_client import TursoClientError, TursoHTTPClie
 
 logger = logging.getLogger("efso-radar.repository.turso")
 
+_CLAIMABLE_NOTIFICATION_STATUSES = (
+    DeliveryStatus.PENDING.value,
+    DeliveryStatus.HELD_QUIET_HOURS.value,
+    DeliveryStatus.FAILED.value,
+)
+
 
 class TursoStateRepository(StateRepository):
     """Turso-backed state repository communicating over HTTP /v2/pipeline."""
@@ -558,11 +564,15 @@ class TursoStateRepository(StateRepository):
         message_text: str,
         worker_id: str,
         lease_seconds: int = 300,
+        now: Optional[datetime] = None,
     ) -> bool:
         self._assert_writable()
-        now = utc_now()
-        now_iso = now.isoformat()
-        lease_exp = (now + timedelta(seconds=lease_seconds)).isoformat()
+        if not worker_id or not str(worker_id).strip():
+            return False
+
+        ref_now = now or utc_now()
+        now_iso = ref_now.isoformat()
+        lease_exp = (ref_now + timedelta(seconds=lease_seconds)).isoformat()
 
         res = self.client.execute(
             """
@@ -574,56 +584,63 @@ class TursoStateRepository(StateRepository):
         )
         row = res.fetchone()
 
-        if row:
-            if row["status"] == DeliveryStatus.SENT.value:
-                return False
-            if (
-                row["status"] == DeliveryStatus.DISPATCHING.value
-                and row.get("lease_expires_at")
-                and row["lease_expires_at"] > now_iso
-                and row.get("lease_worker_id") != worker_id
-            ):
-                return False
+        if row and row["status"] not in _CLAIMABLE_NOTIFICATION_STATUSES:
+            return False
 
-            self.client.execute(
-                """
-                UPDATE notifications
-                SET status = ?, lease_worker_id = ?, lease_expires_at = ?
-                WHERE notification_id = ?
-                """,
-                [DeliveryStatus.DISPATCHING.value, worker_id, lease_exp, notification_id],
-            )
-        else:
-            self.client.execute(
-                """
-                INSERT INTO notifications
-                (notification_id, story_id, kind, channel, sent_at, status,
-                 message_text, headline_tr, score, lease_worker_id, lease_expires_at)
-                VALUES (?, ?, ?, 'TELEGRAM', ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    notification_id,
-                    story_id,
-                    kind.value,
-                    now_iso,
-                    DeliveryStatus.DISPATCHING.value,
-                    message_text,
-                    headline_tr,
-                    score,
-                    worker_id,
-                    lease_exp,
-                ],
-            )
-        return True
+        res_exec = self.client.execute(
+            """
+            INSERT INTO notifications
+            (notification_id, story_id, kind, channel, sent_at, status,
+             message_text, headline_tr, score, lease_worker_id, lease_expires_at)
+            VALUES (?, ?, ?, 'TELEGRAM', ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(notification_id) DO UPDATE SET
+                status = ?,
+                lease_worker_id = excluded.lease_worker_id,
+                lease_expires_at = excluded.lease_expires_at
+            WHERE notifications.status IN ('PENDING', 'HELD_QUIET_HOURS', 'FAILED')
+            """,
+            [
+                notification_id,
+                story_id,
+                kind.value,
+                now_iso,
+                DeliveryStatus.DISPATCHING.value,
+                message_text,
+                headline_tr,
+                score,
+                worker_id,
+                lease_exp,
+                DeliveryStatus.DISPATCHING.value,
+            ],
+        )
+        return res_exec.affected_row_count > 0
 
     def record_notification(self, record: NotificationRecord) -> None:
         self._assert_writable()
+        if getattr(record, "is_preview", False):
+            logger.debug("Skipping durable persistence for preview notification %s", record.notification_id)
+            return
+
+        delivered_iso = record.sent_at.isoformat() if record.status == DeliveryStatus.SENT else None
         self.client.execute(
             """
-            INSERT OR REPLACE INTO notifications
-            (notification_id, story_id, update_id, kind, channel, sent_at, status,
+            INSERT INTO notifications
+            (notification_id, story_id, update_id, kind, channel, sent_at, delivered_at, status,
              message_text, headline_tr, score, error_message)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(notification_id) DO UPDATE SET
+                story_id = excluded.story_id,
+                update_id = excluded.update_id,
+                kind = excluded.kind,
+                channel = excluded.channel,
+                sent_at = excluded.sent_at,
+                delivered_at = COALESCE(notifications.delivered_at, excluded.delivered_at),
+                status = excluded.status,
+                message_text = excluded.message_text,
+                headline_tr = excluded.headline_tr,
+                score = excluded.score,
+                error_message = excluded.error_message
+            WHERE notifications.status NOT IN ('SENT', 'DELIVERY_UNCERTAIN', 'DISPATCHING')
             """,
             [
                 record.notification_id,
@@ -632,6 +649,7 @@ class TursoStateRepository(StateRepository):
                 record.kind.value,
                 record.channel,
                 record.sent_at.isoformat(),
+                delivered_iso,
                 record.status.value,
                 record.message_text,
                 record.headline_tr,
@@ -640,33 +658,109 @@ class TursoStateRepository(StateRepository):
             ],
         )
 
-    def mark_notification_delivered(self, notification_id: str, delivered_at: datetime) -> None:
+    def mark_notification_delivered(
+        self,
+        notification_id: str,
+        delivered_at: datetime,
+        worker_id: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> bool:
         self._assert_writable()
-        self.client.execute(
-            """
-            UPDATE notifications
-            SET status = ?, delivered_at = ?, lease_worker_id = NULL,
-            lease_expires_at = NULL, error_message = NULL
-            WHERE notification_id = ?
-            """,
-            [DeliveryStatus.SENT.value, delivered_at.isoformat(), notification_id],
-        )
+        now_iso = (now or utc_now()).isoformat()
+        if worker_id is not None:
+            res = self.client.execute(
+                """
+                UPDATE notifications
+                SET status = ?, delivered_at = ?, lease_worker_id = NULL,
+                    lease_expires_at = NULL, error_message = NULL
+                WHERE notification_id = ?
+                  AND status = ?
+                  AND lease_worker_id = ?
+                  AND (lease_expires_at IS NULL OR lease_expires_at > ?)
+                """,
+                [
+                    DeliveryStatus.SENT.value,
+                    delivered_at.isoformat(),
+                    notification_id,
+                    DeliveryStatus.DISPATCHING.value,
+                    worker_id,
+                    now_iso,
+                ],
+            )
+        else:
+            res = self.client.execute(
+                """
+                UPDATE notifications
+                SET status = ?, delivered_at = ?, lease_worker_id = NULL,
+                    lease_expires_at = NULL, error_message = NULL
+                WHERE notification_id = ?
+                  AND status IN ('PENDING', 'HELD_QUIET_HOURS', 'DISPATCHING', 'FAILED')
+                """,
+                [DeliveryStatus.SENT.value, delivered_at.isoformat(), notification_id],
+            )
+        return res.affected_row_count > 0
 
     def record_notification_failure(
         self,
         notification_id: str,
         error_message: str,
         status: DeliveryStatus = DeliveryStatus.FAILED,
-    ) -> None:
+        worker_id: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> bool:
         self._assert_writable()
-        self.client.execute(
-            """
-            UPDATE notifications
-            SET status = ?, lease_worker_id = NULL, lease_expires_at = NULL, error_message = ?
-            WHERE notification_id = ?
-            """,
-            [status.value, error_message, notification_id],
-        )
+        if status == DeliveryStatus.SENT:
+            raise ValueError("Use mark_notification_delivered() to record confirmed SENT delivery.")
+
+        now_iso = (now or utc_now()).isoformat()
+        if worker_id is not None:
+            if status == DeliveryStatus.DELIVERY_UNCERTAIN:
+                res = self.client.execute(
+                    """
+                    UPDATE notifications
+                    SET status = ?, lease_worker_id = NULL, lease_expires_at = NULL, error_message = ?
+                    WHERE notification_id = ?
+                      AND status = ?
+                      AND lease_worker_id = ?
+                    """,
+                    [
+                        status.value,
+                        error_message,
+                        notification_id,
+                        DeliveryStatus.DISPATCHING.value,
+                        worker_id,
+                    ],
+                )
+            else:
+                res = self.client.execute(
+                    """
+                    UPDATE notifications
+                    SET status = ?, lease_worker_id = NULL, lease_expires_at = NULL, error_message = ?
+                    WHERE notification_id = ?
+                      AND status = ?
+                      AND lease_worker_id = ?
+                      AND (lease_expires_at IS NULL OR lease_expires_at > ?)
+                    """,
+                    [
+                        status.value,
+                        error_message,
+                        notification_id,
+                        DeliveryStatus.DISPATCHING.value,
+                        worker_id,
+                        now_iso,
+                    ],
+                )
+        else:
+            res = self.client.execute(
+                """
+                UPDATE notifications
+                SET status = ?, lease_worker_id = NULL, lease_expires_at = NULL, error_message = ?
+                WHERE notification_id = ?
+                  AND status NOT IN ('SENT', 'DELIVERY_UNCERTAIN', 'EXPIRED_STALE')
+                """,
+                [status.value, error_message, notification_id],
+            )
+        return res.affected_row_count > 0
 
     def get_held_notifications(
         self, max_age_hours: Optional[int] = None, now: Optional[datetime] = None
@@ -727,17 +821,21 @@ class TursoStateRepository(StateRepository):
         )
         return res.affected_row_count
 
-    def recover_expired_dispatch_claims(self) -> int:
+    def recover_expired_dispatch_claims(self, now: Optional[datetime] = None) -> int:
         self._assert_writable()
-        now_iso = utc_now().isoformat()
+        now_iso = (now or utc_now()).isoformat()
         res = self.client.execute(
             """
             UPDATE notifications
-            SET status = ?, error_message = 'Dispatch lease expired without confirmation',
-                lease_worker_id = NULL, lease_expires_at = NULL
-            WHERE status = ? AND lease_expires_at < ?
+            SET status = ?,
+                error_message = 'Dispatch lease expired without confirmation; external delivery effect is uncertain',
+                lease_worker_id = NULL,
+                lease_expires_at = NULL
+            WHERE status = ?
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at <= ?
             """,
-            [DeliveryStatus.FAILED.value, DeliveryStatus.DISPATCHING.value, now_iso],
+            [DeliveryStatus.DELIVERY_UNCERTAIN.value, DeliveryStatus.DISPATCHING.value, now_iso],
         )
         return res.affected_row_count
 

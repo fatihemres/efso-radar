@@ -4,6 +4,8 @@ import unittest
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
+import httpx
+
 from efso_radar.ai.client import AIEditorialEngine
 from efso_radar.config import Settings
 from efso_radar.domain import (
@@ -14,9 +16,11 @@ from efso_radar.domain import (
     NotificationRecord,
     StoryCategory,
     SuggestedFormat,
+    VerificationStatus,
     utc_now,
 )
 from efso_radar.notifications.base import NotificationChannel
+from efso_radar.notifications.telegram import TelegramNotificationChannel
 from efso_radar.orchestrator import RadarOrchestrator
 from efso_radar.repositories.sqlite import SqliteStateRepository
 from efso_radar.sources.base import NewsSource
@@ -1242,6 +1246,182 @@ class TestOrchestrator(unittest.TestCase):
         self.assertFalse(repo_crowded.is_article_processed(c_low_crowded.id))
         pending_ids = {c.id for c in repo_crowded.get_pending_candidates(now=self.now)}
         self.assertIn(c_low_crowded.id, pending_ids)
+
+    def test_dispatch_accounting_excludes_preview_held_failed_uncertain_and_dry_run(self):
+        """notifications_dispatched counts only confirmed non-preview SENT deliveries."""
+        editor_chat = "2220000002"
+        base_settings = Settings(
+            sqlite_db_path=self.db_path,
+            ai_evaluation_enabled=True,
+            quiet_hours_enabled=False,
+            telegram_bot_token="123456:SYNTHETIC-TEST-TOKEN",
+            telegram_primary_editor_chat_id=editor_chat,
+            telegram_allowed_chat_ids=[editor_chat],
+            telegram_delivery_enabled=False,
+            telegram_retry_backoff_base=0.0,
+        )
+
+        def make_pick(art: Article) -> EditorialAssessment:
+            return EditorialAssessment(
+                article_ids=[art.id],
+                score=95,
+                kind=EditorialKind.NEW,
+                verification_status=VerificationStatus.OFFICIAL_CONFIRMATION,
+                headline_tr=art.title,
+                cover_title_tr="KAPAK",
+                caption_idea_tr="Özet",
+                why_efso_tr="Test",
+                suggested_format=SuggestedFormat.POST,
+                category=StoryCategory.YERLI,
+                supporting_articles=[art],
+            )
+
+        # 1. Disabled delivery (preview) -> 0 dispatched, 0 HTTP, no durable SENT row
+        db_prev = Path(self.temp_dir.name) / "acct_preview.db"
+        repo_prev = SqliteStateRepository(db_prev)
+        art_prev = Article.create("Preview Haberi", "https://example.invalid/prev", "Kaynak", self.now)
+        calls_prev: list[httpx.Request] = []
+        orch_prev = RadarOrchestrator(
+            settings=base_settings.model_copy(update={"sqlite_db_path": db_prev}),
+            repository=repo_prev,
+            source=MockNewsSource([art_prev], successes=1),
+            ai_engine=MockAIEngine([make_pick(art_prev)]),
+            notifier=TelegramNotificationChannel(
+                settings=base_settings,
+                transport=httpx.MockTransport(lambda req: (calls_prev.append(req), httpx.Response(200, json={"ok": True, "result": {"message_id": 1}}))[1]),
+                repository=repo_prev,
+            ),
+        )
+        res_prev = orch_prev.run(dry_run=False, now=self.now)
+        self.assertTrue(res_prev.success)
+        self.assertEqual(res_prev.notifications_dispatched, 0)
+        self.assertEqual(len(calls_prev), 0)
+        story_prev_id = f"EFSO-{self.now.strftime('%Y%m%d')}-{art_prev.id[:8]}"
+        self.assertFalse(repo_prev.has_story_been_alerted(story_prev_id))
+
+        # 2. Live dry_run=True -> 0 dispatched, 0 HTTP
+        live_settings = base_settings.model_copy(update={"telegram_delivery_enabled": True})
+        calls_dry: list[httpx.Request] = []
+        orch_dry = RadarOrchestrator(
+            settings=live_settings.model_copy(update={"sqlite_db_path": db_prev}),
+            repository=repo_prev,
+            source=MockNewsSource([art_prev], successes=1),
+            ai_engine=MockAIEngine([make_pick(art_prev)]),
+            notifier=TelegramNotificationChannel(
+                settings=live_settings,
+                transport=httpx.MockTransport(lambda req: (calls_dry.append(req), httpx.Response(200, json={"ok": True, "result": {"message_id": 2}}))[1]),
+                repository=repo_prev,
+            ),
+        )
+        res_dry = orch_dry.run(dry_run=True, now=self.now)
+        self.assertEqual(res_dry.notifications_dispatched, 0)
+        self.assertEqual(len(calls_dry), 0)
+
+        # 3. Quiet hours HOLD -> 0 dispatched, 0 HTTP, held stored
+        db_hold = Path(self.temp_dir.name) / "acct_hold.db"
+        repo_hold = SqliteStateRepository(db_hold)
+        art_hold = Article.create("Quiet Hold Haberi", "https://example.invalid/hold", "Kaynak", self.now)
+        hold_settings = live_settings.model_copy(
+            update={
+                "sqlite_db_path": db_hold,
+                "quiet_hours_enabled": True,
+                "quiet_hours_start_utc": "08:00",
+                "quiet_hours_end_utc": "12:00",
+                "quiet_hours_behavior": "HOLD",
+            }
+        )
+        calls_hold: list[httpx.Request] = []
+        orch_hold = RadarOrchestrator(
+            settings=hold_settings,
+            repository=repo_hold,
+            source=MockNewsSource([art_hold], successes=1),
+            ai_engine=MockAIEngine([make_pick(art_hold)]),
+            notifier=TelegramNotificationChannel(
+                settings=hold_settings,
+                transport=httpx.MockTransport(lambda req: (calls_hold.append(req), httpx.Response(200, json={"ok": True, "result": {"message_id": 3}}))[1]),
+                repository=repo_hold,
+            ),
+        )
+        res_hold = orch_hold.run(dry_run=False, now=self.now)
+        self.assertEqual(res_hold.notifications_dispatched, 0)
+        self.assertEqual(len(calls_hold), 0)
+        self.assertEqual(len(repo_hold.get_held_notifications()), 1)
+
+        # 4. DELIVERY_UNCERTAIN (timeout) -> 0 dispatched, 1 HTTP, 0 HTTP on repeat
+        db_unc = Path(self.temp_dir.name) / "acct_unc.db"
+        repo_unc = SqliteStateRepository(db_unc)
+        art_unc = Article.create("Uncertain Haberi", "https://example.invalid/unc", "Kaynak", self.now)
+        calls_unc: list[httpx.Request] = []
+
+        def timeout_handler(req: httpx.Request) -> httpx.Response:
+            calls_unc.append(req)
+            raise httpx.ReadTimeout("Simulated timeout", request=req)
+
+        orch_unc = RadarOrchestrator(
+            settings=live_settings.model_copy(update={"sqlite_db_path": db_unc}),
+            repository=repo_unc,
+            source=MockNewsSource([art_unc], successes=1),
+            ai_engine=MockAIEngine([make_pick(art_unc)]),
+            notifier=TelegramNotificationChannel(
+                settings=live_settings,
+                transport=httpx.MockTransport(timeout_handler),
+                repository=repo_unc,
+            ),
+        )
+        res_unc = orch_unc.run(dry_run=False, now=self.now)
+        self.assertEqual(res_unc.notifications_dispatched, 0)
+        self.assertEqual(len(calls_unc), 1)
+        story_unc_id = f"EFSO-{self.now.strftime('%Y%m%d')}-{art_unc.id[:8]}"
+        self.assertTrue(repo_unc.has_story_been_alerted(story_unc_id))
+
+        res_unc_repeat = orch_unc.run(dry_run=False, now=self.now + timedelta(minutes=10))
+        self.assertEqual(res_unc_repeat.notifications_dispatched, 0)
+        self.assertEqual(len(calls_unc), 1)
+
+        # 5. FAILED (HTTP 403) -> 0 dispatched, 1 HTTP
+        db_fail = Path(self.temp_dir.name) / "acct_fail.db"
+        repo_fail = SqliteStateRepository(db_fail)
+        art_fail = Article.create("Failed 403 Haberi", "https://example.invalid/fail", "Kaynak", self.now)
+        calls_fail: list[httpx.Request] = []
+        orch_fail = RadarOrchestrator(
+            settings=live_settings.model_copy(update={"sqlite_db_path": db_fail}),
+            repository=repo_fail,
+            source=MockNewsSource([art_fail], successes=1),
+            ai_engine=MockAIEngine([make_pick(art_fail)]),
+            notifier=TelegramNotificationChannel(
+                settings=live_settings,
+                transport=httpx.MockTransport(lambda req: (calls_fail.append(req), httpx.Response(403, json={"ok": False, "description": "Forbidden"}))[1]),
+                repository=repo_fail,
+            ),
+        )
+        res_fail = orch_fail.run(dry_run=False, now=self.now)
+        self.assertEqual(res_fail.notifications_dispatched, 0)
+        self.assertEqual(len(calls_fail), 1)
+
+        # 6. Confirmed non-preview live SENT -> 1 dispatched, 1 HTTP; scan_only -> 0 dispatched, 0 HTTP
+        db_ok = Path(self.temp_dir.name) / "acct_ok.db"
+        repo_ok = SqliteStateRepository(db_ok)
+        art_ok = Article.create("Confirmed Live Haberi", "https://example.invalid/ok", "Kaynak", self.now)
+        calls_ok: list[httpx.Request] = []
+        channel_ok = TelegramNotificationChannel(
+            settings=live_settings,
+            transport=httpx.MockTransport(lambda req: (calls_ok.append(req), httpx.Response(200, json={"ok": True, "result": {"message_id": 901}}))[1]),
+            repository=repo_ok,
+        )
+        orch_ok = RadarOrchestrator(
+            settings=live_settings.model_copy(update={"sqlite_db_path": db_ok}),
+            repository=repo_ok,
+            source=MockNewsSource([art_ok], successes=1),
+            ai_engine=MockAIEngine([make_pick(art_ok)]),
+            notifier=channel_ok,
+        )
+        res_ok = orch_ok.run(dry_run=False, now=self.now)
+        self.assertEqual(res_ok.notifications_dispatched, 1)
+        self.assertEqual(len(calls_ok), 1)
+
+        res_scan = orch_ok.run_scan_only(dry_run=False, now=self.now + timedelta(minutes=5))
+        self.assertEqual(res_scan.notifications_dispatched, 0)
+        self.assertEqual(len(calls_ok), 1)
 
 
 if __name__ == "__main__":

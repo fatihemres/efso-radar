@@ -139,6 +139,7 @@ class StateRepository(ABC):
         message_text: str,
         worker_id: str,
         lease_seconds: int = 300,
+        now: Optional[datetime] = None,
     ) -> bool:
         """Claim a notification with an expiring worker lease before attempting external dispatch."""
         pass
@@ -149,8 +150,14 @@ class StateRepository(ABC):
         pass
 
     @abstractmethod
-    def mark_notification_delivered(self, notification_id: str, delivered_at: datetime) -> None:
-        """Update a notification record's status to SENT after successful delivery."""
+    def mark_notification_delivered(
+        self,
+        notification_id: str,
+        delivered_at: datetime,
+        worker_id: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Update a notification record's status to SENT after confirmed delivery."""
         pass
 
     @abstractmethod
@@ -159,7 +166,9 @@ class StateRepository(ABC):
         notification_id: str,
         error_message: str,
         status: DeliveryStatus = DeliveryStatus.FAILED,
-    ) -> None:
+        worker_id: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> bool:
         """Mark a notification delivery as failed or uncertain with an error message."""
         pass
 
@@ -178,8 +187,8 @@ class StateRepository(ABC):
         pass
 
     @abstractmethod
-    def recover_expired_dispatch_claims(self) -> int:
-        """Recover any orphaned in-flight dispatch claims from crashed processes."""
+    def recover_expired_dispatch_claims(self, now: Optional[datetime] = None) -> int:
+        """Recover orphaned expired in-flight dispatch claims to DELIVERY_UNCERTAIN."""
         pass
 
     # --- Maintenance & Migrations ---

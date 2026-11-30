@@ -10,12 +10,15 @@ Verifies:
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from efso_radar.ai.client import AIEditorialEngine
 from efso_radar.config import Settings
@@ -32,6 +35,7 @@ from efso_radar.domain import (
     SuggestedFormat,
     utc_now,
 )
+from efso_radar.notifications.telegram import TelegramNotificationChannel
 from efso_radar.orchestrator import RadarOrchestrator
 from efso_radar.repositories.sqlite import SqliteStateRepository
 from efso_radar.repositories.turso import TursoStateRepository
@@ -245,16 +249,30 @@ class TestStoryIntelligence(unittest.TestCase):
     def test_pipeline_allows_significant_update_on_previously_alerted_story(self):
         """End-to-end pipeline test:
 
-        Run 1: Story A is alerted.
-        Run 2: Meaningful development on Story A arrives -> alert dispatched!
-        Run 3: Same development on Story A arrives again -> duplicate alert suppressed!
+        Run 1: Story A is alerted (1 confirmed mock HTTP delivery to PRIMARY_EDITOR).
+        Run 2: Meaningful development on Story A arrives -> 1 additional confirmed mock HTTP delivery!
+        Run 3: Same development on Story A arrives again -> duplicate alert suppressed (0 additional HTTP)!
         """
+        editor_chat_id = "2220000002"
         settings = Settings(
             min_score=85,
             ai_evaluation_enabled=True,
-            enable_quiet_hours=False,
+            quiet_hours_enabled=False,
             sqlite_db_path=self.db_path,
+            telegram_delivery_enabled=True,
+            telegram_bot_token="123456:SYNTHETIC-TEST-TOKEN-9999",
+            telegram_primary_editor_chat_id=editor_chat_id,
+            telegram_allowed_chat_ids=[editor_chat_id],
+            telegram_retry_backoff_base=0.0,
         )
+
+        http_requests: list[httpx.Request] = []
+
+        def mock_telegram_handler(request: httpx.Request) -> httpx.Response:
+            http_requests.append(request)
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 100 + len(http_requests)}})
+
+        transport = httpx.MockTransport(mock_telegram_handler)
 
         # --- RUN 1: Initial Story ---
         art1 = Article.create("Kenan İmirzalıoğlu yeni projeyle dönüyor", "https://magazin.com/kenan-1", "Magazin", self.now)
@@ -276,14 +294,29 @@ class TestStoryIntelligence(unittest.TestCase):
             repository=self.sqlite_repo,
             source=MockNewsSource([art1]),
             ai_engine=MockAIEngine([pick1]),
+            notifier=TelegramNotificationChannel(settings=settings, transport=transport, repository=self.sqlite_repo),
         )
         res1 = orch1.run(dry_run=False, now=self.now)
         self.assertTrue(res1.success)
         self.assertEqual(res1.picks_approved, 1)
         self.assertEqual(res1.notifications_dispatched, 1)
+        self.assertEqual(len(http_requests), 1)
+        body1 = json.loads(http_requests[0].content.decode("utf-8"))
+        self.assertEqual(body1["chat_id"], editor_chat_id)
 
         parent_story_id = f"EFSO-{self.now.strftime('%Y%m%d')}-{art1.id[:8]}"
         self.assertTrue(self.sqlite_repo.has_story_been_alerted(parent_story_id, kind=EditorialKind.NEW))
+        with self.sqlite_repo._connection() as conn:
+            new_notif_rows = conn.execute(
+                "SELECT notification_id, status, delivered_at FROM notifications WHERE story_id = ? AND kind = 'NEW'",
+                (parent_story_id,),
+            ).fetchall()
+        self.assertEqual(len(new_notif_rows), 1)
+        self.assertEqual(new_notif_rows[0]["status"], DeliveryStatus.SENT.value)
+        self.assertIsNotNone(new_notif_rows[0]["delivered_at"])
+        deliv1 = self.sqlite_repo.get_telegram_delivery(editor_chat_id, new_notif_rows[0]["notification_id"])
+        self.assertIsNotNone(deliv1)
+        self.assertEqual(deliv1.status, DeliveryStatus.SENT)
 
         # --- RUN 2: Significant Update on Story A ---
         later = self.now + timedelta(hours=3)
@@ -309,12 +342,27 @@ class TestStoryIntelligence(unittest.TestCase):
             repository=self.sqlite_repo,
             source=MockNewsSource([art2]),
             ai_engine=MockAIEngine([pick2]),
+            notifier=TelegramNotificationChannel(settings=settings, transport=transport, repository=self.sqlite_repo),
         )
         res2 = orch2.run(dry_run=False, now=later)
         self.assertTrue(res2.success)
         self.assertEqual(res2.picks_approved, 1)
         # Crucial check: UPDATE was NOT suppressed by the existing alert on parent_story_id!
         self.assertEqual(res2.notifications_dispatched, 1)
+        self.assertEqual(len(http_requests), 2)
+        body2 = json.loads(http_requests[1].content.decode("utf-8"))
+        self.assertEqual(body2["chat_id"], editor_chat_id)
+        with self.sqlite_repo._connection() as conn:
+            upd_notif_rows = conn.execute(
+                "SELECT notification_id, status, delivered_at FROM notifications WHERE story_id = ? AND kind = 'UPDATE'",
+                (parent_story_id,),
+            ).fetchall()
+        self.assertEqual(len(upd_notif_rows), 1)
+        self.assertEqual(upd_notif_rows[0]["status"], DeliveryStatus.SENT.value)
+        self.assertIsNotNone(upd_notif_rows[0]["delivered_at"])
+        deliv2 = self.sqlite_repo.get_telegram_delivery(editor_chat_id, upd_notif_rows[0]["notification_id"])
+        self.assertIsNotNone(deliv2)
+        self.assertEqual(deliv2.status, DeliveryStatus.SENT)
 
         # --- RUN 3: Repetition of the SAME development ---
         much_later = self.now + timedelta(hours=5)
@@ -339,8 +387,10 @@ class TestStoryIntelligence(unittest.TestCase):
             repository=self.sqlite_repo,
             source=MockNewsSource([art3]),
             ai_engine=MockAIEngine([pick3]),
+            notifier=TelegramNotificationChannel(settings=settings, transport=transport, repository=self.sqlite_repo),
         )
         res3 = orch3.run(dry_run=False, now=much_later)
         self.assertTrue(res3.success)
         # Should be suppressed because this exact development was already alerted!
         self.assertEqual(res3.notifications_dispatched, 0)
+        self.assertEqual(len(http_requests), 2)
