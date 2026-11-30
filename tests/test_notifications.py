@@ -465,12 +465,16 @@ class TestNotifications(unittest.TestCase):
             def json(self):
                 raise RuntimeError("unexpected post-POST response decode failure")
 
+        def _raise_direct_post_runtime_error(req: httpx.Request) -> httpx.Response:
+            raise RuntimeError("simulated post-POST client.post failure")
+
         ambiguous_handlers = [
             ("http_408", lambda req: httpx.Response(408, json={"ok": False, "error_code": 408, "description": "Request Timeout"})),
             ("http_202_accepted", lambda req: httpx.Response(202, json={"ok": True, "result": {"message_id": 123}})),
             ("malformed_200_missing_result", lambda req: httpx.Response(200, json={"ok": True})),
             ("malformed_200_ok_str_false", lambda req: httpx.Response(200, json={"ok": "false", "result": {"message_id": 1}})),
-            ("post_post_unexpected_exc", lambda req: RaisingJsonResponse(200, content=b"{}")),
+            ("malformed_200_json_decode_runtime_error", lambda req: RaisingJsonResponse(200, content=b"{}")),
+            ("direct_post_runtime_error", _raise_direct_post_runtime_error),
         ]
 
         # 1. Legacy initialized JSON ledger path (repository=None) + reload replay check
@@ -499,6 +503,10 @@ class TestNotifications(unittest.TestCase):
                     self.assertEqual(res1["masked_chat_id"], masked_editor)
                     self.assertNotIn(editor_chat, json.dumps(res1))
                     self.assertNotIn(bot_token, json.dumps(res1))
+                    if label == "malformed_200_json_decode_runtime_error":
+                        self.assertIn("Invalid JSON acknowledgement", res1["error"])
+                    elif label == "direct_post_runtime_error":
+                        self.assertIn("Ambiguous post-POST exception", res1["error"])
 
                     reloaded_ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
                     can_key = f"{editor_chat}:{res1['canonical_outbox_key']}"
@@ -561,6 +569,10 @@ class TestNotifications(unittest.TestCase):
                             self.assertEqual(res1["masked_chat_id"], masked_editor)
                             self.assertNotIn(editor_chat, json.dumps(res1))
                             self.assertNotIn(bot_token, json.dumps(res1))
+                            if label == "malformed_200_json_decode_runtime_error":
+                                self.assertIn("Invalid JSON acknowledgement", res1["error"])
+                            elif label == "direct_post_runtime_error":
+                                self.assertIn("Ambiguous post-POST exception", res1["error"])
 
                             outbox = repo1.get_telegram_delivery(editor_chat, res1["canonical_outbox_key"])
                             self.assertIsNotNone(outbox)
@@ -704,6 +716,26 @@ class TestNotifications(unittest.TestCase):
                 self.assertTrue(res["attempt_made"])
                 self.assertEqual(res["attempts_count"], 1)
                 self.assertNotIn(admin_chat, json.dumps(res))
+
+        # Direct post-POST RuntimeError raised by transport exercises connectivity helper outer exception branch
+        conn_exc_calls: list[httpx.Request] = []
+
+        def _raise_conn_post_exc(req: httpx.Request) -> httpx.Response:
+            conn_exc_calls.append(req)
+            raise RuntimeError("simulated post-POST connectivity failure")
+
+        res_conn_exc = run_one_shot_connectivity_test(
+            settings,
+            transport=httpx.MockTransport(_raise_conn_post_exc),
+            dry_run=False,
+        )
+        self.assertEqual(len(conn_exc_calls), 1)
+        self.assertEqual(res_conn_exc["status"], "DELIVERY_UNCERTAIN")
+        self.assertTrue(res_conn_exc["attempt_made"])
+        self.assertEqual(res_conn_exc["attempts_count"], 1)
+        self.assertIn("Ambiguous post-POST error", res_conn_exc["error"])
+        self.assertNotIn(admin_chat, json.dumps(res_conn_exc))
+        self.assertNotIn("123456:SYNTHETIC-CONN-TOKEN", json.dumps(res_conn_exc))
 
 
 if __name__ == "__main__":
