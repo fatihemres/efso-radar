@@ -664,10 +664,16 @@ class TursoStateRepository(StateRepository):
         delivered_at: datetime,
         worker_id: Optional[str] = None,
         now: Optional[datetime] = None,
+        expected_status: Optional[DeliveryStatus] = None,
     ) -> bool:
         self._assert_writable()
         now_iso = (now or utc_now()).isoformat()
         if worker_id is not None:
+            owner = str(worker_id).strip()
+            if not owner:
+                return False
+            if expected_status is not None and expected_status != DeliveryStatus.DISPATCHING:
+                return False
             res = self.client.execute(
                 """
                 UPDATE notifications
@@ -676,27 +682,37 @@ class TursoStateRepository(StateRepository):
                 WHERE notification_id = ?
                   AND status = ?
                   AND lease_worker_id = ?
-                  AND (lease_expires_at IS NULL OR lease_expires_at > ?)
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > ?
                 """,
                 [
                     DeliveryStatus.SENT.value,
                     delivered_at.isoformat(),
                     notification_id,
                     DeliveryStatus.DISPATCHING.value,
-                    worker_id,
+                    owner,
                     now_iso,
                 ],
             )
         else:
+            if expected_status is not None:
+                if expected_status.value not in _CLAIMABLE_NOTIFICATION_STATUSES:
+                    return False
+                allowed_statuses = (expected_status.value,)
+            else:
+                allowed_statuses = _CLAIMABLE_NOTIFICATION_STATUSES
+            placeholders = ", ".join("?" for _ in allowed_statuses)
             res = self.client.execute(
-                """
+                f"""
                 UPDATE notifications
                 SET status = ?, delivered_at = ?, lease_worker_id = NULL,
                     lease_expires_at = NULL, error_message = NULL
                 WHERE notification_id = ?
-                  AND status IN ('PENDING', 'HELD_QUIET_HOURS', 'DISPATCHING', 'FAILED')
+                  AND status IN ({placeholders})
+                  AND lease_worker_id IS NULL
+                  AND lease_expires_at IS NULL
                 """,
-                [DeliveryStatus.SENT.value, delivered_at.isoformat(), notification_id],
+                [DeliveryStatus.SENT.value, delivered_at.isoformat(), notification_id, *allowed_statuses],
             )
         return res.affected_row_count > 0
 
@@ -707,6 +723,7 @@ class TursoStateRepository(StateRepository):
         status: DeliveryStatus = DeliveryStatus.FAILED,
         worker_id: Optional[str] = None,
         now: Optional[datetime] = None,
+        expected_status: Optional[DeliveryStatus] = None,
     ) -> bool:
         self._assert_writable()
         if status == DeliveryStatus.SENT:
@@ -714,6 +731,11 @@ class TursoStateRepository(StateRepository):
 
         now_iso = (now or utc_now()).isoformat()
         if worker_id is not None:
+            owner = str(worker_id).strip()
+            if not owner:
+                return False
+            if expected_status is not None and expected_status != DeliveryStatus.DISPATCHING:
+                return False
             if status == DeliveryStatus.DELIVERY_UNCERTAIN:
                 res = self.client.execute(
                     """
@@ -722,13 +744,14 @@ class TursoStateRepository(StateRepository):
                     WHERE notification_id = ?
                       AND status = ?
                       AND lease_worker_id = ?
+                      AND lease_expires_at IS NOT NULL
                     """,
                     [
                         status.value,
                         error_message,
                         notification_id,
                         DeliveryStatus.DISPATCHING.value,
-                        worker_id,
+                        owner,
                     ],
                 )
             else:
@@ -739,26 +762,36 @@ class TursoStateRepository(StateRepository):
                     WHERE notification_id = ?
                       AND status = ?
                       AND lease_worker_id = ?
-                      AND (lease_expires_at IS NULL OR lease_expires_at > ?)
+                      AND lease_expires_at IS NOT NULL
+                      AND lease_expires_at > ?
                     """,
                     [
                         status.value,
                         error_message,
                         notification_id,
                         DeliveryStatus.DISPATCHING.value,
-                        worker_id,
+                        owner,
                         now_iso,
                     ],
                 )
         else:
+            if expected_status is not None:
+                if expected_status.value not in _CLAIMABLE_NOTIFICATION_STATUSES:
+                    return False
+                allowed_statuses = (expected_status.value,)
+            else:
+                allowed_statuses = _CLAIMABLE_NOTIFICATION_STATUSES
+            placeholders = ", ".join("?" for _ in allowed_statuses)
             res = self.client.execute(
-                """
+                f"""
                 UPDATE notifications
                 SET status = ?, lease_worker_id = NULL, lease_expires_at = NULL, error_message = ?
                 WHERE notification_id = ?
-                  AND status NOT IN ('SENT', 'DELIVERY_UNCERTAIN', 'EXPIRED_STALE')
+                  AND status IN ({placeholders})
+                  AND lease_worker_id IS NULL
+                  AND lease_expires_at IS NULL
                 """,
-                [status.value, error_message, notification_id],
+                [status.value, error_message, notification_id, *allowed_statuses],
             )
         return res.affected_row_count > 0
 

@@ -131,6 +131,121 @@ class LiveDispatchEligibility:
     reason: str = ""
 
 
+@dataclass(frozen=True)
+class TelegramSendAckClassification:
+    """Strict structural classification of an HTTP 200 Telegram sendMessage acknowledgement."""
+
+    status: DeliveryStatus
+    message_id: Optional[int] = None
+    reason: str = ""
+
+
+def classify_telegram_send_response(
+    status_code: int,
+    payload: Any,
+    *,
+    json_parse_error: Optional[str] = None,
+) -> TelegramSendAckClassification:
+    """Classify a Telegram sendMessage HTTP response fail-closed.
+
+    Confirmed ``SENT`` requires HTTP 200, strict boolean ``ok is True``, no
+    contradictory ``error_code``, a ``dict`` ``result``, and a positive integer
+    ``result.message_id`` (excluding booleans). Any malformed, incomplete, or
+    contradictory post-POST response returns ``DELIVERY_UNCERTAIN``. Explicit
+    ``FAILED`` is returned only for coherent negative client acknowledgements.
+    """
+    if status_code != 200:
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason=f"Unexpected HTTP status {status_code} after POST",
+        )
+    if json_parse_error is not None:
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason=f"Invalid JSON acknowledgement ({json_parse_error})",
+        )
+    if not isinstance(payload, dict):
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason=f"Unexpected JSON payload type {type(payload).__name__}",
+        )
+    if "ok" not in payload or type(payload["ok"]) is not bool:
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason="Missing or non-boolean 'ok' field in Telegram acknowledgement",
+        )
+
+    ok_val = payload["ok"]
+    if ok_val is True:
+        if "error_code" in payload and payload["error_code"] is not None:
+            return TelegramSendAckClassification(
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                reason="Contradictory Telegram response: ok=True with error_code",
+            )
+        result_obj = payload.get("result")
+        if not isinstance(result_obj, dict):
+            return TelegramSendAckClassification(
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                reason="Incomplete Telegram acknowledgement: missing or invalid 'result' object",
+            )
+        msg_id = result_obj.get("message_id")
+        if not (isinstance(msg_id, int) and not isinstance(msg_id, bool) and msg_id > 0):
+            return TelegramSendAckClassification(
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                reason="Incomplete Telegram acknowledgement: missing or invalid integer 'result.message_id'",
+            )
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.SENT,
+            message_id=msg_id,
+        )
+
+    # ok_val is False
+    if "result" in payload and payload["result"] is not None:
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason="Contradictory Telegram response: ok=False with non-null 'result'",
+        )
+
+    has_error_code = "error_code" in payload and payload["error_code"] is not None
+    err_code: Optional[int] = None
+    if has_error_code:
+        raw_err_code = payload["error_code"]
+        if not (isinstance(raw_err_code, int) and not isinstance(raw_err_code, bool)):
+            return TelegramSendAckClassification(
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                reason="Malformed non-integer 'error_code' in Telegram ok=False response",
+            )
+        err_code = raw_err_code
+        if err_code == 408 or err_code >= 500 or not (400 <= err_code < 500):
+            return TelegramSendAckClassification(
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                reason=f"Ambiguous Telegram error_code={err_code} in ok=False response",
+            )
+
+    has_desc = "description" in payload and payload["description"] is not None
+    if has_desc and not isinstance(payload["description"], str):
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason="Malformed non-string 'description' in Telegram ok=False response",
+        )
+    desc_text = payload["description"].strip() if has_desc else ""
+    if not has_error_code and not desc_text:
+        return TelegramSendAckClassification(
+            status=DeliveryStatus.DELIVERY_UNCERTAIN,
+            reason="Incomplete Telegram ok=False response without error_code or description",
+        )
+
+    detail_parts = []
+    if err_code is not None:
+        detail_parts.append(f"error_code={err_code}")
+    if desc_text:
+        detail_parts.append(f"description={desc_text}")
+    return TelegramSendAckClassification(
+        status=DeliveryStatus.FAILED,
+        reason=", ".join(detail_parts),
+    )
+
+
 def derive_telegram_category(assessment: EditorialAssessment) -> TelegramNotificationCategory:
     """Derive the logical Telegram message category for an editorial assessment."""
     if (
@@ -1319,32 +1434,28 @@ class TelegramNotificationChannel(NotificationChannel):
                     attempts_made = attempt
                     resp = client.post(endpoint, json=payload)
 
-                    # 1. Permanent client validation error (HTTP 400)
+                    # 1. Permanent client/auth validation errors (HTTP 400, 401, 403, 404)
                     # Never assume all HTTP 400 responses mean unauthorized recipients!
-                    if resp.status_code == 400:
+                    if resp.status_code in (400, 401, 403, 404):
                         desc = ""
                         try:
-                            desc = resp.json().get("description", "")
+                            err_json = resp.json()
+                            desc = err_json.get("description", "") if isinstance(err_json, dict) else resp.text[:200]
                         except Exception:
                             desc = resp.text[:200]
-                        last_error = self._sanitize(f"Telegram request validation error (HTTP 400): {desc}")
-                        logger.error("Request validation failure (HTTP 400): %s", last_error)
+                        if resp.status_code == 400:
+                            last_error = self._sanitize(f"Telegram request validation error (HTTP 400): {desc}")
+                            logger.error("Request validation failure (HTTP 400): %s", last_error)
+                        elif resp.status_code in (401, 403):
+                            last_error = self._sanitize(f"Telegram access failure (HTTP {resp.status_code}): {desc}")
+                            logger.error("Access failure (HTTP %d): %s", resp.status_code, last_error)
+                        else:
+                            last_error = self._sanitize(f"Telegram endpoint or entity not found (HTTP 404): {desc}")
+                            logger.error("Not found failure (HTTP 404): %s", last_error)
                         final_status = DeliveryStatus.FAILED
                         break
 
-                    # 2. Permanent access failure (HTTP 403)
-                    if resp.status_code == 403:
-                        desc = ""
-                        try:
-                            desc = resp.json().get("description", "")
-                        except Exception:
-                            desc = resp.text[:200]
-                        last_error = self._sanitize(f"Telegram access failure (HTTP 403): {desc}")
-                        logger.error("Access failure (HTTP 403): %s", last_error)
-                        final_status = DeliveryStatus.FAILED
-                        break
-
-                    # 3. Rate limiting (HTTP 429)
+                    # 2. Rate limiting (HTTP 429)
                     if resp.status_code == 429:
                         retry_after = 1.0
                         try:
@@ -1361,12 +1472,14 @@ class TelegramNotificationChannel(NotificationChannel):
                         final_status = DeliveryStatus.FAILED
                         break
 
-                    # 4. Ambiguous Server Errors (HTTP 500, 502, 503, 504, 5xx)
+                    # 3. Ambiguous Timeouts & Server Errors (HTTP 408, 500, 502, 503, 504, 5xx)
                     # Telegram server or upstream reverse proxy may have processed and delivered the message.
                     # Never retry automatically to prevent duplicate message deliveries.
-                    if resp.status_code >= 500:
+                    if resp.status_code == 408 or resp.status_code >= 500:
                         if resp.status_code == 504:
                             last_error = "Ambiguous Telegram server outcome (HTTP 504 Gateway Timeout): Automatic retry skipped to prevent duplicate delivery."
+                        elif resp.status_code == 408:
+                            last_error = "Ambiguous Telegram server outcome (HTTP 408 Request Timeout): Automatic retry skipped to prevent duplicate delivery."
                         else:
                             last_error = self._sanitize(
                                 f"Ambiguous Telegram server error (HTTP {resp.status_code}): {resp.text[:200]}. "
@@ -1390,12 +1503,47 @@ class TelegramNotificationChannel(NotificationChannel):
                             logger.error("Failed to record DELIVERY_UNCERTAIN in repository: %s", ex)
                         break
 
-                    # 5. Parse response JSON safely (malformed 2xx body after POST is ambiguous)
+                    # 4. Any non-200 HTTP status after POST is unexpected/ambiguous
+                    if resp.status_code != 200:
+                        last_error = self._sanitize(
+                            f"Ambiguous Telegram HTTP {resp.status_code} response: {resp.text[:200]}. "
+                            "Automatic retry skipped to prevent duplicate delivery."
+                        )
+                        logger.warning("Unexpected HTTP %d after POST on attempt %d: %s", resp.status_code, attempt, last_error)
+                        final_status = DeliveryStatus.DELIVERY_UNCERTAIN
+                        try:
+                            self._persist_outbox_outcome(
+                                notification_id=notification_id,
+                                recipient_role=recipient_role,
+                                target_chat=target_chat,
+                                category=category,
+                                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                                attempt_count=attempt,
+                                max_attempts=max_attempts,
+                                error_message=last_error,
+                                now=now,
+                            )
+                        except Exception as ex:
+                            logger.error("Failed to record DELIVERY_UNCERTAIN in repository: %s", ex)
+                        break
+
+                    # 5. Parse and strictly classify HTTP 200 response acknowledgement
+                    resp_json: Any = None
+                    parse_err: Optional[str] = None
                     try:
                         resp_json = resp.json()
                     except Exception as parse_exc:
+                        parse_err = str(parse_exc)
+
+                    ack = classify_telegram_send_response(
+                        resp.status_code,
+                        resp_json,
+                        json_parse_error=parse_err,
+                    )
+
+                    if ack.status == DeliveryStatus.DELIVERY_UNCERTAIN:
                         last_error = self._sanitize(
-                            f"Ambiguous Telegram HTTP {resp.status_code} response: invalid JSON ({parse_exc}). "
+                            f"Ambiguous Telegram HTTP {resp.status_code} response: {ack.reason}. "
                             "Automatic retry skipped to prevent duplicate delivery."
                         )
                         logger.warning("%s", last_error)
@@ -1416,32 +1564,8 @@ class TelegramNotificationChannel(NotificationChannel):
                             logger.error("Failed to record DELIVERY_UNCERTAIN in repository: %s", ex)
                         break
 
-                    if not isinstance(resp_json, dict):
-                        last_error = self._sanitize(
-                            f"Ambiguous Telegram HTTP {resp.status_code} response: unexpected payload type {type(resp_json).__name__}. "
-                            "Automatic retry skipped to prevent duplicate delivery."
-                        )
-                        logger.warning("%s", last_error)
-                        final_status = DeliveryStatus.DELIVERY_UNCERTAIN
-                        try:
-                            self._persist_outbox_outcome(
-                                notification_id=notification_id,
-                                recipient_role=recipient_role,
-                                target_chat=target_chat,
-                                category=category,
-                                status=DeliveryStatus.DELIVERY_UNCERTAIN,
-                                attempt_count=attempt,
-                                max_attempts=max_attempts,
-                                error_message=last_error,
-                                now=now,
-                            )
-                        except Exception as ex:
-                            logger.error("Failed to record DELIVERY_UNCERTAIN in repository: %s", ex)
-                        break
-
-                    if resp_json.get("ok"):
-                        result_obj = resp_json.get("result")
-                        msg_id = result_obj.get("message_id") if isinstance(result_obj, dict) else None
+                    if ack.status == DeliveryStatus.SENT:
+                        msg_id = ack.message_id
                         logger.info(
                             "Delivered Telegram message [%s] to %s (id: %s, msg_id: %s)",
                             category.value,
@@ -1509,10 +1633,10 @@ class TelegramNotificationChannel(NotificationChannel):
                             recipient_chat_id=target_chat,
                             recipient_role=recipient_role,
                         )
-                    else:
-                        last_error = self._sanitize(f"Telegram API response not ok: {resp_json}")
-                        final_status = DeliveryStatus.FAILED
-                        break
+
+                    last_error = self._sanitize(f"Telegram API response not ok ({ack.reason})")
+                    final_status = DeliveryStatus.FAILED
+                    break
 
                 except httpx.TimeoutException as exc:
                     # Ambiguous network timeout: request may have reached Telegram before client timeout!
@@ -1732,9 +1856,19 @@ def run_one_shot_connectivity_test(
             resp = cl.post(endpoint, json=payload)
 
             if resp.status_code == 200:
-                resp_json = resp.json()
-                if resp_json.get("ok"):
-                    msg_id = resp_json.get("result", {}).get("message_id")
+                resp_json: Any = None
+                parse_err: Optional[str] = None
+                try:
+                    resp_json = resp.json()
+                except Exception as parse_exc:
+                    parse_err = str(parse_exc)
+                ack = classify_telegram_send_response(
+                    resp.status_code,
+                    resp_json,
+                    json_parse_error=parse_err,
+                )
+                if ack.status == DeliveryStatus.SENT:
+                    msg_id = ack.message_id
                     return {
                         "status": "DELIVERY_SUCCESS",
                         "message": f"Telegram test message successfully delivered (message_id: {msg_id}).",
@@ -1744,14 +1878,27 @@ def run_one_shot_connectivity_test(
                         "masked_chat_id": chat_masked,
                         "masked_token": token_masked,
                     }
-                else:
+                if ack.status == DeliveryStatus.DELIVERY_UNCERTAIN:
                     return {
-                        "status": "DELIVERY_FAILED",
-                        "error": sanitize_telegram_text(f"Telegram API response not ok: {resp_json}", settings.telegram_bot_token),
+                        "status": "DELIVERY_UNCERTAIN",
+                        "error": sanitize_telegram_text(
+                            f"Ambiguous Telegram HTTP 200 acknowledgement: {ack.reason}. Message may have been accepted; automatic retry skipped.",
+                            settings.telegram_bot_token,
+                        ),
                         "attempt_made": True,
                         "attempts_count": 1,
                         "masked_chat_id": chat_masked,
                     }
+                return {
+                    "status": "DELIVERY_FAILED",
+                    "error": sanitize_telegram_text(
+                        f"Telegram API response not ok ({ack.reason})",
+                        settings.telegram_bot_token,
+                    ),
+                    "attempt_made": True,
+                    "attempts_count": 1,
+                    "masked_chat_id": chat_masked,
+                }
 
             if resp.status_code == 400:
                 desc = ""
@@ -2654,9 +2801,19 @@ def deliver_one_shot_editorial_digest(
             resp = http_client.post(endpoint, json=payload)
 
             if resp.status_code == 200:
-                resp_json = resp.json()
-                if resp_json.get("ok"):
-                    msg_id = resp_json.get("result", {}).get("message_id")
+                resp_json: Any = None
+                parse_err: Optional[str] = None
+                try:
+                    resp_json = resp.json()
+                except Exception as parse_exc:
+                    parse_err = str(parse_exc)
+                ack = classify_telegram_send_response(
+                    resp.status_code,
+                    resp_json,
+                    json_parse_error=parse_err,
+                )
+                if ack.status == DeliveryStatus.SENT:
+                    msg_id = ack.message_id
                     persistence_failed = False
                     persistence_err = None
                     try:
@@ -2688,8 +2845,21 @@ def deliver_one_shot_editorial_digest(
                             "attempt_made": True,
                             "attempts_count": 1,
                         })
+                elif ack.status == DeliveryStatus.DELIVERY_UNCERTAIN:
+                    err_msg = sanitize_telegram_text(
+                        f"Ambiguous Telegram HTTP 200 acknowledgement: {ack.reason}. Automatic retry skipped to prevent duplicates.",
+                        settings.telegram_bot_token,
+                    )
+                    _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_UNCERTAIN", err_desc=err_msg)
+                    _record_public_result(r_role, r_masked, {
+                        "status": "DELIVERY_UNCERTAIN",
+                        "error": err_msg,
+                        "digest_hash": digest_hash,
+                        "attempt_made": True,
+                        "attempts_count": 1,
+                    })
                 else:
-                    err_msg = sanitize_telegram_text(f"Telegram API response not ok: {resp_json}", settings.telegram_bot_token)
+                    err_msg = sanitize_telegram_text(f"Telegram API response not ok ({ack.reason})", settings.telegram_bot_token)
                     _save_delivery_record(r_chat, r_role, r_masked, "DELIVERY_FAILED", err_desc=err_msg)
                     _record_public_result(r_role, r_masked, {
                         "status": "DELIVERY_FAILED",

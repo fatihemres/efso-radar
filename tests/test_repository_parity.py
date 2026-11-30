@@ -824,6 +824,83 @@ class RepositoryContractTestMixin:
         self.assertFalse(self.repo.mark_notification_delivered(held_rec.notification_id, t_expired))
         self.assertFalse(self.repo.record_notification_failure(held_rec.notification_id, "downgrade"))
 
+    def test_ownerless_finalization_bypass_closed_and_expected_status_reconciliation_parity(self):
+        """Contract parity: ownerless finalization cannot touch DISPATCHING (active or expired), and expected_status reconciles held safely."""
+        t0 = self.now
+        t_active = t0 + timedelta(seconds=15)
+        t_exp = t0 + timedelta(seconds=180)
+        cid = f"PARITY-OWNERLESS-{type(self.repo).__name__}"
+        self.assertTrue(
+            self.repo.claim_notification_for_dispatch(
+                notification_id=cid,
+                story_id=f"STORY-{cid}",
+                kind=EditorialKind.NEW,
+                headline_tr="Parity",
+                score=90,
+                message_text="Msg",
+                worker_id="worker-a",
+                lease_seconds=60,
+                now=t0,
+            )
+        )
+        # Ownerless attempts on active and expired DISPATCHING fail
+        for check_time in (t_active, t_exp):
+            self.assertFalse(self.repo.mark_notification_delivered(cid, check_time, now=check_time))
+            for st in (DeliveryStatus.FAILED, DeliveryStatus.HELD_QUIET_HOURS, DeliveryStatus.DELIVERY_UNCERTAIN):
+                self.assertFalse(self.repo.record_notification_failure(cid, "ownerless", status=st, now=check_time))
+
+        # Wrong owner fails
+        self.assertFalse(self.repo.mark_notification_delivered(cid, t_active, worker_id="worker-b", now=t_active))
+
+        # Stale owner non-uncertainty finalization fails; uncertainty latching succeeds for owner
+        self.assertFalse(self.repo.mark_notification_delivered(cid, t_exp, worker_id="worker-a", now=t_exp))
+        self.assertTrue(
+            self.repo.record_notification_failure(
+                cid,
+                "expired uncertainty latch",
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                worker_id="worker-a",
+                now=t_exp,
+            )
+        )
+
+        # Atomic expected_status=HELD_QUIET_HOURS reconciliation works when held, rejected once claimed
+        hid = f"PARITY-HELD-RACE-{type(self.repo).__name__}"
+        held = NotificationRecord(
+            notification_id=hid,
+            story_id=f"STORY-{hid}",
+            kind=EditorialKind.NEW,
+            channel="TELEGRAM",
+            sent_at=t0,
+            status=DeliveryStatus.HELD_QUIET_HOURS,
+            message_text="Held",
+            headline_tr="Held",
+            score=90,
+        )
+        self.repo.record_notification(held)
+        self.assertTrue(
+            self.repo.claim_notification_for_dispatch(
+                notification_id=hid,
+                story_id=held.story_id,
+                kind=held.kind,
+                headline_tr=held.headline_tr,
+                score=held.score,
+                message_text=held.message_text,
+                worker_id="worker-c",
+                lease_seconds=60,
+                now=t0,
+            )
+        )
+        self.assertFalse(
+            self.repo.mark_notification_delivered(
+                hid,
+                t_active,
+                now=t_active,
+                expected_status=DeliveryStatus.HELD_QUIET_HOURS,
+            )
+        )
+        self.assertTrue(self.repo.mark_notification_delivered(hid, t_active, worker_id="worker-c", now=t_active))
+
 
     def test_delivery_uncertain_record_replay_idempotency_and_preservation(self):
         """Verifies record_telegram_delivery replay on DELIVERY_UNCERTAIN is a safe no-op preserving all fields."""

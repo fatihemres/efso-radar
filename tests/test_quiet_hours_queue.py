@@ -738,6 +738,220 @@ class TestQuietHoursQueueAndIdempotency(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_malformed_200_ack_during_held_drain_latches_uncertain_and_blocks_restart_resend(self):
+        morning = datetime(2026, 10, 12, 9, 0, tzinfo=timezone.utc)
+        editor_chat = "2220000002"
+        held = self._make_held_record("NOTIF-HELD-BADACK", story_id="STORY-HELD-BADACK", sent_at=morning - timedelta(hours=1))
+        self.repo.record_notification(held)
+
+        settings = Settings(
+            sqlite_db_path=self.db_path,
+            ai_evaluation_enabled=True,
+            quiet_hours_enabled=False,
+            telegram_delivery_enabled=True,
+            telegram_bot_token="123456:SYNTHETIC-TEST-TOKEN",
+            telegram_primary_editor_chat_id=editor_chat,
+            telegram_allowed_chat_ids=[editor_chat],
+            telegram_retry_backoff_base=0.0,
+        )
+        http_calls: list[httpx.Request] = []
+        transport = httpx.MockTransport(
+            lambda req: (http_calls.append(req), httpx.Response(200, json={"ok": "false", "result": {"message_id": 1}}))[1]
+        )
+        orch = RadarOrchestrator(
+            settings=settings,
+            repository=self.repo,
+            source=MockNewsSource([]),
+            ai_engine=MockAIEngine([]),
+            notifier=TelegramNotificationChannel(settings=settings, transport=transport, repository=self.repo),
+        )
+        res1 = orch.run(now=morning)
+        self.assertEqual(res1.notifications_dispatched, 0)
+        self.assertEqual(len(http_calls), 1)
+        row = self._get_notification_row(held.notification_id)
+        self.assertEqual(row["status"], DeliveryStatus.DELIVERY_UNCERTAIN.value)
+        self.assertEqual(self.repo.get_telegram_delivery(editor_chat, held.notification_id).status, DeliveryStatus.DELIVERY_UNCERTAIN)
+
+        reopened = SqliteStateRepository(self.db_path)
+        orch_restart = RadarOrchestrator(
+            settings=settings,
+            repository=reopened,
+            source=MockNewsSource([]),
+            ai_engine=MockAIEngine([]),
+            notifier=TelegramNotificationChannel(
+                settings=settings,
+                transport=httpx.MockTransport(
+                    lambda req: (http_calls.append(req), httpx.Response(200, json={"ok": True, "result": {"message_id": 99}}))[1]
+                ),
+                repository=reopened,
+            ),
+        )
+        res2 = orch_restart.run(now=morning + timedelta(minutes=5))
+        self.assertEqual(res2.notifications_dispatched, 0)
+        self.assertEqual(len(http_calls), 1)
+
+    def test_lease_expiry_during_mocked_http_dispatch_rejects_stale_finalization_and_latches_uncertain(self):
+        morning = datetime(2026, 10, 12, 9, 0, tzinfo=timezone.utc)
+        editor_chat = "2220000002"
+        settings = Settings(
+            sqlite_db_path=self.db_path,
+            ai_evaluation_enabled=True,
+            quiet_hours_enabled=False,
+            telegram_delivery_enabled=True,
+            telegram_bot_token="123456:SYNTHETIC-TEST-TOKEN",
+            telegram_primary_editor_chat_id=editor_chat,
+            telegram_allowed_chat_ids=[editor_chat],
+            telegram_retry_backoff_base=0.0,
+        )
+
+        # Case A: lease expires during HTTP 200 dispatch (elapsed 240s > 180s lease)
+        held_200 = self._make_held_record("NOTIF-EXP-HTTP200", story_id="STORY-EXP-200", sent_at=morning - timedelta(hours=1))
+        self.repo.record_notification(held_200)
+        clock_state = {"now": morning}
+        http_calls: list[httpx.Request] = []
+
+        def slow_200_handler(req: httpx.Request) -> httpx.Response:
+            http_calls.append(req)
+            clock_state["now"] = clock_state["now"] + timedelta(seconds=240)
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 555}})
+
+        orch_slow_200 = RadarOrchestrator(
+            settings=settings,
+            repository=self.repo,
+            source=MockNewsSource([]),
+            ai_engine=MockAIEngine([]),
+            notifier=TelegramNotificationChannel(
+                settings=settings,
+                transport=httpx.MockTransport(slow_200_handler),
+                repository=self.repo,
+            ),
+            clock=lambda: clock_state["now"],
+        )
+        res_slow = orch_slow_200.run(now=None)
+        self.assertEqual(res_slow.notifications_dispatched, 0)
+        self.assertEqual(len(http_calls), 1)
+        row_200 = self._get_notification_row(held_200.notification_id)
+        self.assertEqual(row_200["status"], DeliveryStatus.DELIVERY_UNCERTAIN.value)
+        self.assertIsNone(row_200["delivered_at"])
+
+        # Restart does not retransmit
+        reopened = SqliteStateRepository(self.db_path)
+        res_restart = RadarOrchestrator(
+            settings=settings,
+            repository=reopened,
+            source=MockNewsSource([]),
+            ai_engine=MockAIEngine([]),
+            notifier=TelegramNotificationChannel(
+                settings=settings,
+                transport=httpx.MockTransport(
+                    lambda req: (http_calls.append(req), httpx.Response(200, json={"ok": True, "result": {"message_id": 556}}))[1]
+                ),
+                repository=reopened,
+            ),
+        ).run(now=morning + timedelta(minutes=10))
+        self.assertEqual(res_restart.notifications_dispatched, 0)
+        self.assertEqual(len(http_calls), 1)
+
+        # Case B: lease expires during HTTP 403 dispatch -> cannot finalize as FAILED after expiry; latches DELIVERY_UNCERTAIN
+        held_403 = self._make_held_record("NOTIF-EXP-HTTP403", story_id="STORY-EXP-403", sent_at=morning - timedelta(hours=1))
+        self.repo.record_notification(held_403)
+        clock_403 = {"now": morning + timedelta(minutes=20)}
+
+        def slow_403_handler(req: httpx.Request) -> httpx.Response:
+            http_calls.append(req)
+            clock_403["now"] = clock_403["now"] + timedelta(seconds=240)
+            return httpx.Response(403, json={"ok": False, "description": "Forbidden"})
+
+        res_403 = RadarOrchestrator(
+            settings=settings,
+            repository=self.repo,
+            source=MockNewsSource([]),
+            ai_engine=MockAIEngine([]),
+            notifier=TelegramNotificationChannel(
+                settings=settings,
+                transport=httpx.MockTransport(slow_403_handler),
+                repository=self.repo,
+            ),
+            clock=lambda: clock_403["now"],
+        ).run(now=None)
+        self.assertEqual(res_403.notifications_dispatched, 0)
+        self.assertEqual(len(http_calls), 2)
+        self.assertEqual(self._get_notification_row(held_403.notification_id)["status"], DeliveryStatus.DELIVERY_UNCERTAIN.value)
+
+    def test_preclaim_reconciliation_race_preserves_competing_dispatch_claim(self):
+        morning = datetime(2026, 10, 12, 9, 0, tzinfo=timezone.utc)
+        editor_chat = "2220000002"
+        from efso_radar.domain import TelegramDeliveryRecord
+
+        held = self._make_held_record("NOTIF-RECON-RACE-ORCH", story_id="STORY-RECON-ORCH", sent_at=morning - timedelta(hours=1))
+        self.repo.record_notification(held)
+        self.repo.record_telegram_delivery(
+            TelegramDeliveryRecord(
+                delivery_id=f"DELIV-{held.notification_id}",
+                message_key=held.notification_id,
+                recipient_role="PRIMARY_EDITOR",
+                recipient_chat_id=editor_chat,
+                category=TelegramNotificationCategory.VERIFIED_BREAKING,
+                status=DeliveryStatus.SENT,
+                attempt_count=1,
+                max_attempts=1,
+                created_at=morning - timedelta(minutes=5),
+                updated_at=morning - timedelta(minutes=5),
+                sent_at=morning - timedelta(minutes=5),
+            )
+        )
+
+        # Wrap get_telegram_delivery to simulate a competing worker claiming the held row right before reconciliation updates it
+        orig_get_delivery = self.repo.get_telegram_delivery
+
+        def racing_get_delivery(chat_id: str, msg_key: str):
+            res = orig_get_delivery(chat_id, msg_key)
+            if msg_key == held.notification_id:
+                self.repo.claim_notification_for_dispatch(
+                    notification_id=held.notification_id,
+                    story_id=held.story_id,
+                    kind=held.kind,
+                    headline_tr=held.headline_tr,
+                    score=held.score,
+                    message_text=held.message_text,
+                    worker_id="competing-worker",
+                    lease_seconds=300,
+                    now=morning,
+                )
+            return res
+
+        self.repo.get_telegram_delivery = racing_get_delivery  # type: ignore[method-assign]
+
+        settings = Settings(
+            sqlite_db_path=self.db_path,
+            ai_evaluation_enabled=True,
+            quiet_hours_enabled=False,
+            telegram_delivery_enabled=True,
+            telegram_bot_token="123456:SYNTHETIC-TEST-TOKEN",
+            telegram_primary_editor_chat_id=editor_chat,
+            telegram_allowed_chat_ids=[editor_chat],
+        )
+        http_calls: list[httpx.Request] = []
+        res = RadarOrchestrator(
+            settings=settings,
+            repository=self.repo,
+            source=MockNewsSource([]),
+            ai_engine=MockAIEngine([]),
+            notifier=TelegramNotificationChannel(
+                settings=settings,
+                transport=httpx.MockTransport(
+                    lambda req: (http_calls.append(req), httpx.Response(200, json={"ok": True, "result": {"message_id": 1}}))[1]
+                ),
+                repository=self.repo,
+            ),
+        ).run(now=morning)
+
+        self.assertEqual(res.notifications_dispatched, 0)
+        self.assertEqual(len(http_calls), 0)
+        row = self._get_notification_row(held.notification_id)
+        self.assertEqual(row["status"], DeliveryStatus.DISPATCHING.value)
+        self.assertEqual(row["lease_worker_id"], "competing-worker")
+        self.assertIsNotNone(row["lease_expires_at"])
 
 
 if __name__ == "__main__":

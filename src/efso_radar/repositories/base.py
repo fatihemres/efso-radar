@@ -156,8 +156,9 @@ class StateRepository(ABC):
         delivered_at: datetime,
         worker_id: Optional[str] = None,
         now: Optional[datetime] = None,
+        expected_status: Optional[DeliveryStatus] = None,
     ) -> bool:
-        """Update a notification record's status to SENT after confirmed delivery."""
+        """Update a notification record's status to SENT after confirmed delivery or held reconciliation."""
         pass
 
     @abstractmethod
@@ -168,6 +169,7 @@ class StateRepository(ABC):
         status: DeliveryStatus = DeliveryStatus.FAILED,
         worker_id: Optional[str] = None,
         now: Optional[datetime] = None,
+        expected_status: Optional[DeliveryStatus] = None,
     ) -> bool:
         """Mark a notification delivery as failed or uncertain with an error message."""
         pass

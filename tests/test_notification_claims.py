@@ -38,6 +38,7 @@ class NotificationClaimsContractMixin:
             message_text="Alert text",
             worker_id="worker-alpha",
             lease_seconds=300,
+            now=self.now,
         )
         self.assertTrue(claimed_w1)
 
@@ -51,11 +52,22 @@ class NotificationClaimsContractMixin:
             message_text="Alert text",
             worker_id="worker-beta",
             lease_seconds=300,
+            now=self.now,
         )
         self.assertFalse(claimed_w2)
 
-        # Worker 1 confirms successful delivery
-        self.repo.mark_notification_delivered(notif_id, self.now)
+        # Ownerless finalization cannot bypass active claim
+        self.assertFalse(self.repo.mark_notification_delivered(notif_id, self.now, now=self.now))
+
+        # Worker 1 confirms successful delivery with matching owner
+        self.assertTrue(
+            self.repo.mark_notification_delivered(
+                notif_id,
+                self.now,
+                worker_id="worker-alpha",
+                now=self.now + timedelta(seconds=5),
+            )
+        )
 
         # Worker 2 cannot claim an already SENT notification
         claimed_w2_again = self.repo.claim_notification_for_dispatch(
@@ -67,6 +79,7 @@ class NotificationClaimsContractMixin:
             message_text="Alert text",
             worker_id="worker-beta",
             lease_seconds=300,
+            now=self.now + timedelta(seconds=10),
         )
         self.assertFalse(claimed_w2_again)
 
@@ -74,18 +87,39 @@ class NotificationClaimsContractMixin:
         notif_id = "NOTIF-TEST-FAIL"
         story_id = "EFSO-STORY-FAIL"
 
-        self.repo.claim_notification_for_dispatch(
-            notification_id=notif_id,
-            story_id=story_id,
-            kind=EditorialKind.NEW,
-            headline_tr="Hata Test Başlığı",
-            score=88,
-            message_text="Alert text",
-            worker_id="worker-1",
-            lease_seconds=120,
+        self.assertTrue(
+            self.repo.claim_notification_for_dispatch(
+                notification_id=notif_id,
+                story_id=story_id,
+                kind=EditorialKind.NEW,
+                headline_tr="Hata Test Başlığı",
+                score=88,
+                message_text="Alert text",
+                worker_id="worker-1",
+                lease_seconds=120,
+                now=self.now,
+            )
         )
 
-        self.repo.record_notification_failure(notif_id, "Telegram HTTP 429 Too Many Requests")
+        # Ownerless failure call cannot clear active claim
+        self.assertFalse(
+            self.repo.record_notification_failure(
+                notif_id,
+                "Ownerless bypass attempt",
+                now=self.now + timedelta(seconds=5),
+            )
+        )
+        self.assertEqual(self._fetch_notif_row(notif_id)["status"], DeliveryStatus.DISPATCHING.value)
+
+        # Matching owner records retryable failure while lease is valid
+        self.assertTrue(
+            self.repo.record_notification_failure(
+                notif_id,
+                "Telegram HTTP 429 Too Many Requests",
+                worker_id="worker-1",
+                now=self.now + timedelta(seconds=5),
+            )
+        )
 
         # Notification can now be re-claimed after failure if appropriate
         claimed_retry = self.repo.claim_notification_for_dispatch(
@@ -97,6 +131,7 @@ class NotificationClaimsContractMixin:
             message_text="Alert text",
             worker_id="worker-2",
             lease_seconds=120,
+            now=self.now + timedelta(seconds=10),
         )
         self.assertTrue(claimed_retry)
 
@@ -333,6 +368,203 @@ class NotificationClaimsContractMixin:
                 now=t_expired + timedelta(minutes=5),
             )
         )
+
+    def _clear_lease_expiry(self, notif_id: str) -> None:
+        sql = "UPDATE notifications SET lease_expires_at = NULL WHERE notification_id = ?"
+        if hasattr(self.repo, "_connection"):
+            with self.repo._connection() as conn:
+                conn.execute(sql, (notif_id,))
+        else:
+            self.repo.client.execute(sql, [notif_id])
+
+    def test_ownerless_wrong_owner_null_lease_and_reconciliation_atomic_guards(self):
+        # 1. Active DISPATCHING claim blocks ownerless and wrong-owner finalizations across all target statuses
+        active_id = "NOTIF-ACTIVE-CLAIM"
+        t0 = self.now
+        self.assertTrue(
+            self.repo.claim_notification_for_dispatch(
+                notification_id=active_id,
+                story_id="STORY-ACTIVE",
+                kind=EditorialKind.NEW,
+                headline_tr="Title",
+                score=90,
+                message_text="Msg",
+                worker_id="worker-owner",
+                lease_seconds=120,
+                now=t0,
+            )
+        )
+        t_active = t0 + timedelta(seconds=30)
+        for caller in (None, "", "   ", "worker-other"):
+            self.assertFalse(self.repo.mark_notification_delivered(active_id, t_active, worker_id=caller, now=t_active))
+            for st in (DeliveryStatus.FAILED, DeliveryStatus.HELD_QUIET_HOURS, DeliveryStatus.DELIVERY_UNCERTAIN):
+                self.assertFalse(
+                    self.repo.record_notification_failure(
+                        active_id,
+                        "unauthorized",
+                        status=st,
+                        worker_id=caller,
+                        now=t_active,
+                    )
+                )
+        row_active = self._fetch_notif_row(active_id)
+        self.assertEqual(row_active["status"], DeliveryStatus.DISPATCHING.value)
+        self.assertEqual(row_active["lease_worker_id"], "worker-owner")
+        self.assertIsNotNone(row_active["lease_expires_at"])
+
+        # 2. Expired DISPATCHING claim blocks ownerless and wrong-owner finalizations, and blocks non-uncertain stale owner
+        t_expired = t0 + timedelta(seconds=240)
+        for caller in (None, "worker-other"):
+            self.assertFalse(self.repo.mark_notification_delivered(active_id, t_expired, worker_id=caller, now=t_expired))
+            for st in (DeliveryStatus.FAILED, DeliveryStatus.HELD_QUIET_HOURS, DeliveryStatus.DELIVERY_UNCERTAIN):
+                self.assertFalse(
+                    self.repo.record_notification_failure(
+                        active_id,
+                        "expired bypass",
+                        status=st,
+                        worker_id=caller,
+                        now=t_expired,
+                    )
+                )
+        self.assertFalse(
+            self.repo.record_notification_failure(
+                active_id,
+                "stale hold restore",
+                status=DeliveryStatus.HELD_QUIET_HOURS,
+                worker_id="worker-owner",
+                now=t_expired,
+            )
+        )
+        row_still_disp = self._fetch_notif_row(active_id)
+        self.assertEqual(row_still_disp["status"], DeliveryStatus.DISPATCHING.value)
+        self.assertEqual(row_still_disp["lease_worker_id"], "worker-owner")
+
+        # Matching owner CAN fail-closed latch expired claim to DELIVERY_UNCERTAIN, blocking future reclaim after reopen
+        self.assertTrue(
+            self.repo.record_notification_failure(
+                active_id,
+                "Post-expiry fail-closed uncertainty",
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                worker_id="worker-owner",
+                now=t_expired,
+            )
+        )
+        fresh_repo = self._reopen_repo()
+        self.assertEqual(self._fetch_notif_row(active_id, fresh_repo)["status"], DeliveryStatus.DELIVERY_UNCERTAIN.value)
+        self.assertFalse(
+            fresh_repo.claim_notification_for_dispatch(
+                notification_id=active_id,
+                story_id="STORY-ACTIVE",
+                kind=EditorialKind.NEW,
+                headline_tr="Title",
+                score=90,
+                message_text="Msg",
+                worker_id="worker-restart",
+                lease_seconds=120,
+                now=t_expired + timedelta(minutes=2),
+            )
+        )
+
+        # 3. Corrupted DISPATCHING row with lease_expires_at IS NULL is rejected even for matching owner
+        null_lease_id = "NOTIF-NULL-LEASE"
+        self.assertTrue(
+            self.repo.claim_notification_for_dispatch(
+                notification_id=null_lease_id,
+                story_id="STORY-NULL-LEASE",
+                kind=EditorialKind.NEW,
+                headline_tr="Title",
+                score=90,
+                message_text="Msg",
+                worker_id="worker-owner",
+                lease_seconds=120,
+                now=t0,
+            )
+        )
+        self._clear_lease_expiry(null_lease_id)
+        self.assertFalse(
+            self.repo.mark_notification_delivered(null_lease_id, t_active, worker_id="worker-owner", now=t_active)
+        )
+        self.assertFalse(
+            self.repo.record_notification_failure(
+                null_lease_id,
+                "null lease fail",
+                status=DeliveryStatus.FAILED,
+                worker_id="worker-owner",
+                now=t_active,
+            )
+        )
+
+        # 4. Expected-state atomic reconciliation on HELD_QUIET_HOURS succeeds iff unclaimed held; race with claim loses cleanly
+        reconcile_ok_id = "NOTIF-RECONCILE-OK"
+        self.repo.record_notification(
+            NotificationRecord(
+                notification_id=reconcile_ok_id,
+                story_id="STORY-RECON-OK",
+                kind=EditorialKind.NEW,
+                sent_at=t0,
+                status=DeliveryStatus.HELD_QUIET_HOURS,
+                message_text="Held",
+                headline_tr="Held",
+                score=91,
+            )
+        )
+        self.assertTrue(
+            self.repo.mark_notification_delivered(
+                reconcile_ok_id,
+                t_active,
+                now=t_active,
+                expected_status=DeliveryStatus.HELD_QUIET_HOURS,
+            )
+        )
+        self.assertEqual(self._fetch_notif_row(reconcile_ok_id)["status"], DeliveryStatus.SENT.value)
+
+        reconcile_race_id = "NOTIF-RECONCILE-RACE"
+        self.repo.record_notification(
+            NotificationRecord(
+                notification_id=reconcile_race_id,
+                story_id="STORY-RECON-RACE",
+                kind=EditorialKind.NEW,
+                sent_at=t0,
+                status=DeliveryStatus.HELD_QUIET_HOURS,
+                message_text="Held",
+                headline_tr="Held",
+                score=91,
+            )
+        )
+        # Concurrent worker claims row into DISPATCHING before reconciliation runs
+        self.assertTrue(
+            self.repo.claim_notification_for_dispatch(
+                notification_id=reconcile_race_id,
+                story_id="STORY-RECON-RACE",
+                kind=EditorialKind.NEW,
+                headline_tr="Held",
+                score=91,
+                message_text="Held",
+                worker_id="worker-racer",
+                lease_seconds=120,
+                now=t0,
+            )
+        )
+        self.assertFalse(
+            self.repo.mark_notification_delivered(
+                reconcile_race_id,
+                t_active,
+                now=t_active,
+                expected_status=DeliveryStatus.HELD_QUIET_HOURS,
+            )
+        )
+        self.assertFalse(
+            self.repo.record_notification_failure(
+                reconcile_race_id,
+                "Outbox uncertain",
+                status=DeliveryStatus.DELIVERY_UNCERTAIN,
+                now=t_active,
+                expected_status=DeliveryStatus.HELD_QUIET_HOURS,
+            )
+        )
+        race_row = self._fetch_notif_row(reconcile_race_id)
+        self.assertEqual(race_row["status"], DeliveryStatus.DISPATCHING.value)
+        self.assertEqual(race_row["lease_worker_id"], "worker-racer")
 
     def test_record_notification_skips_preview_and_preserves_sent(self):
         preview_rec = NotificationRecord(
