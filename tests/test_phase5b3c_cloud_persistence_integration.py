@@ -787,19 +787,27 @@ class TestPhase5B3CCloudPersistenceIntegration(unittest.TestCase):
                 mock_delegate.assert_not_called()
 
                 # Lexical-before-resolve guarantee: outside lexical path rejects without Path.resolve/realpath
-                def _forbid_resolve(*_args: Any, **_kwargs: Any) -> Any:
-                    raise AssertionError("Resolution must not run for obvious lexical outside-root targets")
+                class _UnexpectedResolutionError(RuntimeError):
+                    pass
 
-                with patch.object(Path, "resolve", _forbid_resolve), patch(
-                    "os.path.realpath", side_effect=_forbid_resolve
-                ):
+                mock_resolve = MagicMock(
+                    side_effect=_UnexpectedResolutionError("Path.resolve must not run for lexical outside-root targets")
+                )
+                mock_realpath = MagicMock(
+                    side_effect=_UnexpectedResolutionError("os.path.realpath must not run for lexical outside-root targets")
+                )
+                with patch.object(Path, "resolve", mock_resolve), patch("os.path.realpath", mock_realpath):
                     for bad_args, bad_kwargs in (
                         ((outside_db,), {}),
                         ((f"{outside_uri}?mode=ro",), {"uri": True}),
                     ):
                         mock_delegate.reset_mock()
-                        with self.assertRaises(AssertionError):
+                        mock_resolve.reset_mock()
+                        mock_realpath.reset_mock()
+                        with self.assertRaisesRegex(AssertionError, "lexically outside test temporary root"):
                             sqlite3.connect(*bad_args, **bad_kwargs)
+                        mock_resolve.assert_not_called()
+                        mock_realpath.assert_not_called()
                         mock_delegate.assert_not_called()
 
             # 4. Disposable-directory confirmation with real SQLite via the active test guard

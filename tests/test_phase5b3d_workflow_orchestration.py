@@ -704,26 +704,48 @@ class TestWorkflowOfflinePreviewIsolation(unittest.TestCase):
                 mock_os_open.assert_not_called()
 
                 # Lexical-before-resolve guarantee: obvious stand-in/non-ephemeral paths reject before resolve/realpath
-                def _forbid_resolve(*_args: Any, **_kwargs: Any) -> Any:
-                    raise AssertionError("Resolution must not run for obvious lexical boundary rejections")
+                class _UnexpectedResolutionError(RuntimeError):
+                    pass
 
-                with patch.object(Path, "resolve", _forbid_resolve), patch(
-                    "os.path.realpath", side_effect=_forbid_resolve
-                ):
-                    for bad_args, bad_kwargs in (
-                        ((synth_db,), {}),
-                        ((outside_non_ephemeral,), {}),
-                        ((f"{outside_uri}?mode=ro",), {"uri": True}),
+                mock_resolve = MagicMock(
+                    side_effect=_UnexpectedResolutionError("Path.resolve must not run for lexical boundary rejections")
+                )
+                mock_realpath = MagicMock(
+                    side_effect=_UnexpectedResolutionError("os.path.realpath must not run for lexical boundary rejections")
+                )
+                with patch.object(Path, "resolve", mock_resolve), patch("os.path.realpath", mock_realpath):
+                    for bad_args, bad_kwargs, expected_msg in (
+                        ((synth_db,), {}, "targeted forbidden stand-in/operational data path"),
+                        ((outside_non_ephemeral,), {}, "non-ephemeral location outside preview tempdir"),
+                        ((f"{outside_uri}?mode=ro",), {"uri": True}, "non-ephemeral location outside preview tempdir"),
                     ):
                         mock_sqlite.reset_mock()
-                        with self.assertRaises(AssertionError):
+                        mock_resolve.reset_mock()
+                        mock_realpath.reset_mock()
+                        with self.assertRaisesRegex(AssertionError, expected_msg):
                             sqlite3.connect(*bad_args, **bad_kwargs)
+                        mock_resolve.assert_not_called()
+                        mock_realpath.assert_not_called()
                         mock_sqlite.assert_not_called()
 
-                    mock_builtins_open.reset_mock()
-                    with self.assertRaises(AssertionError):
-                        builtins.open(synth_state, "r", encoding="utf-8")
-                    mock_builtins_open.assert_not_called()
+                    for ro_target in (synth_state, synth_db):
+                        for op_label, opener, delegate_mock in (
+                            ("builtins.open", lambda p: builtins.open(p, "rb"), mock_builtins_open),
+                            ("io.open", lambda p: io.open(p, "rb"), mock_io_open),
+                            ("Path.open", lambda p: p.open("rb"), mock_path_open),
+                            ("os.open", lambda p: os.open(p, os.O_RDONLY), mock_os_open),
+                        ):
+                            delegate_mock.reset_mock()
+                            mock_resolve.reset_mock()
+                            mock_realpath.reset_mock()
+                            with self.assertRaisesRegex(
+                                AssertionError,
+                                f"unexpectedly opened forbidden/operational target via {op_label}",
+                            ):
+                                opener(ro_target)
+                            mock_resolve.assert_not_called()
+                            mock_realpath.assert_not_called()
+                            delegate_mock.assert_not_called()
 
                 # 3. Ephemeral preview disk (direct + URI) and legitimate file positive controls delegate cleanly
                 sqlite3.connect(ephemeral_db)

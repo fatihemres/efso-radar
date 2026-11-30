@@ -1154,6 +1154,36 @@ class TestOfflineCLIAndSafety(unittest.TestCase):
                 mock_builtins_open.assert_not_called()
                 mock_os_open.assert_not_called()
 
+                # Lexical-before-resolve guarantee: obvious stand-in read-only opens reject before resolve/realpath
+                class _UnexpectedResolutionError(RuntimeError):
+                    pass
+
+                mock_resolve = MagicMock(
+                    side_effect=_UnexpectedResolutionError("Path.resolve must not run for lexical stand-in opens")
+                )
+                mock_realpath = MagicMock(
+                    side_effect=_UnexpectedResolutionError("os.path.realpath must not run for lexical stand-in opens")
+                )
+                with patch.object(Path, "resolve", mock_resolve), patch("os.path.realpath", mock_realpath):
+                    for ro_target in (standin_env, standin_state, standin_db):
+                        for op_label, opener, delegate_mock in (
+                            ("builtins.open", lambda p: builtins.open(p, "rb"), mock_builtins_open),
+                            ("io.open", lambda p: io.open(p, "rb"), mock_io_open),
+                            ("Path.open", lambda p: p.open("rb"), mock_path_open),
+                            ("os.open", lambda p: os.open(p, os.O_RDONLY), mock_os_open),
+                        ):
+                            delegate_mock.reset_mock()
+                            mock_resolve.reset_mock()
+                            mock_realpath.reset_mock()
+                            with self.assertRaisesRegex(
+                                AssertionError,
+                                f"unexpectedly accessed operational/stand-in path via {op_label}",
+                            ):
+                                opener(ro_target)
+                            mock_resolve.assert_not_called()
+                            mock_realpath.assert_not_called()
+                            delegate_mock.assert_not_called()
+
                 # 2. Disk-backed SQLite, NUL query keys/values, malformed % encodings, and masqueraded URIs reject before delegate
                 for bad_args, bad_kwargs in [
                     ((standin_db,), {}),

@@ -1499,21 +1499,29 @@ class TestPhase5B3C2StagingPreflight(unittest.TestCase):
                 self.assertFalse(outside_db.exists())
 
                 # Lexical-before-resolve guarantee: stand-in & outside lexical targets reject before resolve/realpath
-                def _forbid_resolve(*_args: Any, **_kwargs: Any) -> Any:
-                    raise AssertionError("Resolution must not run for obvious lexical boundary rejections")
+                class _UnexpectedResolutionError(RuntimeError):
+                    pass
 
-                with patch.object(Path, "resolve", _forbid_resolve), patch(
-                    "os.path.realpath", side_effect=_forbid_resolve
-                ):
-                    for bad_args, bad_kwargs in (
-                        ((self.synthetic_standin_db_path,), {}),
-                        ((f"{standin_uri}?mode=ro",), {"uri": True}),
-                        ((outside_db,), {}),
-                        ((f"{outside_uri}?mode=ro",), {"uri": True}),
+                mock_resolve = MagicMock(
+                    side_effect=_UnexpectedResolutionError("Path.resolve must not run for lexical boundary rejections")
+                )
+                mock_realpath = MagicMock(
+                    side_effect=_UnexpectedResolutionError("os.path.realpath must not run for lexical boundary rejections")
+                )
+                with patch.object(Path, "resolve", mock_resolve), patch("os.path.realpath", mock_realpath):
+                    for bad_args, bad_kwargs, expected_msg in (
+                        ((self.synthetic_standin_db_path,), {}, "targeted synthetic stand-in DB"),
+                        ((f"{standin_uri}?mode=ro",), {"uri": True}, "targeted synthetic stand-in DB"),
+                        ((outside_db,), {}, "lexically outside test temporary root"),
+                        ((f"{outside_uri}?mode=ro",), {"uri": True}, "lexically outside test temporary root"),
                     ):
                         mock_delegate.reset_mock()
-                        with self.assertRaises(AssertionError):
+                        mock_resolve.reset_mock()
+                        mock_realpath.reset_mock()
+                        with self.assertRaisesRegex(AssertionError, expected_msg):
                             sqlite3.connect(*bad_args, **bad_kwargs)
+                        mock_resolve.assert_not_called()
+                        mock_realpath.assert_not_called()
                         mock_delegate.assert_not_called()
 
                 # 3. Legitimate exact memory and sandboxed temp-disk positive controls delegate cleanly
