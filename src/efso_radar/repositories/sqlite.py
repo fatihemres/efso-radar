@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import tempfile
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -82,7 +83,11 @@ class SyntheticFixtureOwnership:
     _token: object
 
 
-def _reject_lexical_or_symlink_target_before_io(db_path: Path) -> Path:
+def _reject_lexical_or_symlink_target_before_io(
+    db_path: Path,
+    *,
+    check_adjacent_ledgers: bool = True,
+) -> Path:
     """Validate synthetic fixture path lexically and for symlinks/aliases BEFORE any mkdir or I/O."""
     raw_str = str(db_path or "").strip()
     if not raw_str or raw_str == ":memory:":
@@ -113,11 +118,25 @@ def _reject_lexical_or_symlink_target_before_io(db_path: Path) -> Path:
             )
 
     # 2. Check target and all ancestors for symlinks / link aliases before touching target
+    raw_temp = Path(tempfile.gettempdir())
+    system_temp = raw_temp.resolve()
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
     for ancestor in (candidate, *candidate.parents):
         if os.path.islink(str(ancestor)):
             raise DeliveryStateError(
                 f"Synthetic test fixture path contains symlink/alias component '{ancestor}': '{candidate}'."
             )
+        if ancestor == raw_temp or ancestor == system_temp:
+            break
+        if reparse_flag:
+            try:
+                anc_st = os.lstat(str(ancestor))
+            except FileNotFoundError:
+                anc_st = None
+            if anc_st is not None and bool(getattr(anc_st, "st_file_attributes", 0) & reparse_flag):
+                raise DeliveryStateError(
+                    f"Synthetic test fixture path contains reparse-point/junction component '{ancestor}': '{candidate}'."
+                )
 
     resolved = candidate.resolve(strict=False)
     if resolved == op_data_dir or resolved.is_relative_to(op_data_dir):
@@ -130,16 +149,34 @@ def _reject_lexical_or_symlink_target_before_io(db_path: Path) -> Path:
         )
 
     # 3. Verify resolved path is strictly inside OS temporary storage (and not equal to tempdir itself)
-    system_temp = Path(tempfile.gettempdir()).resolve()
     if resolved == system_temp or not resolved.is_relative_to(system_temp):
         raise DeliveryStateError(
             f"Synthetic test fixture path '{resolved}' must reside strictly within temporary directory '{system_temp}'."
         )
 
-    # 4. Verify parent chain uses real non-symlink directories (do not create directories first)
-    if (resolved.parent / "telegram_digest_delivery_ledger.json").exists() or (
-        resolved.parent / "experiment_budget_ledger.json"
-    ).exists():
+    # Reject reparse points on resolved path/ancestors below temp and verify hardlink-free target if present
+    for ancestor in (resolved, *resolved.parents):
+        if ancestor == system_temp:
+            break
+        if os.path.islink(str(ancestor)):
+            raise DeliveryStateError(
+                f"Synthetic test fixture path contains symlink/alias component '{ancestor}': '{resolved}'."
+            )
+        if reparse_flag:
+            try:
+                res_st = os.lstat(str(ancestor))
+            except FileNotFoundError:
+                res_st = None
+            if res_st is not None and bool(getattr(res_st, "st_file_attributes", 0) & reparse_flag):
+                raise DeliveryStateError(
+                    f"Synthetic test fixture path contains reparse-point/junction component '{ancestor}': '{resolved}'."
+                )
+
+    # 4. At creation time, refuse pre-existing operational ledgers adjacent to target
+    if check_adjacent_ledgers and (
+        (resolved.parent / "telegram_digest_delivery_ledger.json").exists()
+        or (resolved.parent / "experiment_budget_ledger.json").exists()
+    ):
         raise DeliveryStateError(
             f"Synthetic test fixture cannot reside adjacent to operational ledgers: '{resolved}'."
         )
@@ -170,12 +207,12 @@ class SqliteStateRepository(StateRepository):
         self._owned_resolved_path: Optional[Path] = _owned_resolved_path if self._is_owned_synthetic_fixture else None
         self._owned_dev_ino: Optional[tuple[int, int]] = _owned_dev_ino if self._is_owned_synthetic_fixture else None
         if not _skip_init:
+            if _init_target_version == APPLICATION_SCHEMA_V7_VERSION and not self._is_owned_synthetic_fixture:
+                raise DeliveryStateError(
+                    "Application Schema v7 initialization is restricted to owned synthetic fixtures."
+                )
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             if _init_target_version == APPLICATION_SCHEMA_V7_VERSION:
-                if not self._is_owned_synthetic_fixture:
-                    raise DeliveryStateError(
-                        "Application Schema v7 initialization is restricted to owned synthetic fixtures."
-                    )
                 self._init_application_v7_db()
             else:
                 self._init_db()
@@ -199,22 +236,68 @@ class SqliteStateRepository(StateRepository):
 
         path = Path(db_path)
         resolved = _reject_lexical_or_symlink_target_before_io(path)
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        # Re-check parent chain after mkdir so no symlink/junction appeared in between
+        resolved = _reject_lexical_or_symlink_target_before_io(resolved)
 
-        # Never allow an arbitrary pre-existing SQLite database to be adopted as a synthetic fixture
-        if resolved.exists() and resolved.stat().st_size > 0:
+        # Exclusive creation rejects ANY pre-existing empty or non-empty file or hardlink alias
+        try:
+            fd = os.open(str(resolved), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except FileExistsError as exc:
+            try:
+                ex_st = os.lstat(str(resolved))
+            except OSError:
+                ex_st = None
+            if ex_st is not None and stat.S_ISREG(ex_st.st_mode) and ex_st.st_size > 0:
+                raise DeliveryStateError(
+                    f"Cannot adopt pre-existing non-empty database '{resolved}' (size {ex_st.st_size} bytes) "
+                    "as synthetic fixture. Synthetic fixtures must be created exclusively."
+                ) from exc
             raise DeliveryStateError(
-                f"Cannot adopt pre-existing non-empty database '{resolved}' (size {resolved.stat().st_size} bytes) "
-                "as synthetic fixture. Synthetic fixtures must be created fresh."
+                f"Cannot adopt pre-existing file '{resolved}' as synthetic fixture. Synthetic fixtures must be created exclusively."
+            ) from exc
+        os.close(fd)
+
+        try:
+            created_st = os.lstat(str(resolved))
+        except Exception:
+            try:
+                resolved.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        if not stat.S_ISREG(created_st.st_mode) or created_st.st_nlink != 1:
+            try:
+                resolved.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise DeliveryStateError(
+                f"Created synthetic fixture '{resolved}' must be a regular unaliased file (nlink=1)."
             )
 
-        repo = cls(
-            resolved,
-            _internal_fixture_token=_FIXTURE_OWNERSHIP_TOKEN,
-            _init_target_version=target_schema_version,
-        )
-        st = os.stat(resolved)
-        repo._owned_resolved_path = resolved
-        repo._owned_dev_ino = (st.st_dev, st.st_ino)
+        owned_dev_ino = (created_st.st_dev, created_st.st_ino)
+        try:
+            repo = cls(
+                resolved,
+                _internal_fixture_token=_FIXTURE_OWNERSHIP_TOKEN,
+                _init_target_version=target_schema_version,
+                _owned_resolved_path=resolved,
+                _owned_dev_ino=owned_dev_ino,
+            )
+            post_st = os.lstat(str(resolved))
+            if not stat.S_ISREG(post_st.st_mode) or post_st.st_nlink != 1 or (post_st.st_dev, post_st.st_ino) != owned_dev_ino:
+                raise DeliveryStateError(
+                    f"Synthetic fixture file identity changed during initialization: '{resolved}'."
+                )
+        except Exception:
+            try:
+                cur_st = os.lstat(str(resolved))
+                if (cur_st.st_dev, cur_st.st_ino) == owned_dev_ino and cur_st.st_nlink == 1:
+                    resolved.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return repo
 
     def get_synthetic_fixture_ownership(self) -> SyntheticFixtureOwnership:
@@ -235,12 +318,17 @@ class SqliteStateRepository(StateRepository):
         if not isinstance(ownership, SyntheticFixtureOwnership) or ownership._token is not _FIXTURE_OWNERSHIP_TOKEN:
             raise DeliveryStateError("Cannot reopen fixture without verified synthetic ownership token.")
 
-        resolved = _reject_lexical_or_symlink_target_before_io(ownership.db_path)
+        resolved = _reject_lexical_or_symlink_target_before_io(
+            ownership.db_path, check_adjacent_ledgers=False
+        )
         if resolved != ownership.resolved_path:
             raise DeliveryStateError("Synthetic fixture path identity mismatch on reopen.")
-        if not resolved.exists() or not resolved.is_file():
-            raise DeliveryStateError(f"Owned synthetic fixture does not exist on reopen: '{resolved}'.")
-        st = os.stat(resolved)
+        try:
+            st = os.lstat(str(resolved))
+        except FileNotFoundError as exc:
+            raise DeliveryStateError(f"Owned synthetic fixture does not exist on reopen: '{resolved}'.") from exc
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise DeliveryStateError(f"Owned synthetic fixture is not a regular unaliased file on reopen: '{resolved}'.")
         if (st.st_dev, st.st_ino) != ownership.dev_ino:
             raise DeliveryStateError("Synthetic fixture file identity (dev/inode) changed on reopen.")
 
@@ -264,17 +352,22 @@ class SqliteStateRepository(StateRepository):
         )
 
     def _assert_owned_synthetic_fixture(self) -> Path:
-        """Verify instance owns a non-symlink temp fixture with unchanged file identity."""
+        """Verify instance owns a non-symlink temp fixture with unchanged unaliased file identity."""
         if not getattr(self, "_is_owned_synthetic_fixture", False) or self._owned_resolved_path is None:
             raise DeliveryStateError(
                 "Operation restricted to explicitly owned synthetic fixtures created via create_owned_synthetic_fixture()."
             )
-        resolved = _reject_lexical_or_symlink_target_before_io(self.db_path)
+        resolved = _reject_lexical_or_symlink_target_before_io(
+            self.db_path, check_adjacent_ledgers=False
+        )
         if resolved != self._owned_resolved_path:
             raise DeliveryStateError("Synthetic fixture path identity mismatch.")
-        if not resolved.exists():
-            raise DeliveryStateError(f"Owned synthetic fixture file missing: '{resolved}'.")
-        st = os.stat(resolved)
+        try:
+            st = os.lstat(str(resolved))
+        except FileNotFoundError as exc:
+            raise DeliveryStateError(f"Owned synthetic fixture file missing: '{resolved}'.") from exc
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise DeliveryStateError(f"Owned synthetic fixture has invalid file link/type (nlink={st.st_nlink}): '{resolved}'.")
         if self._owned_dev_ino is None or (st.st_dev, st.st_ino) != self._owned_dev_ino:
             raise DeliveryStateError("Synthetic fixture file identity changed (cannot adopt replaced file).")
         return resolved
@@ -291,12 +384,20 @@ class SqliteStateRepository(StateRepository):
         - Avoids unnecessary WAL checkpointing on operational databases: WAL truncation is
           performed only on explicitly owned synthetic fixtures in temporary storage.
         """
-        if getattr(self, "_is_owned_synthetic_fixture", False) and self.db_path.exists():
+        if getattr(self, "_is_owned_synthetic_fixture", False):
+            # Re-verify unaliased ownership before touching SQLite on close; skip cleanly if already unlinked.
             try:
-                with closing(sqlite3.connect(self.db_path, timeout=5.0)) as conn:
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            except Exception as exc:
-                logger.debug("Synthetic fixture WAL checkpoint on close: %s", exc)
+                os.lstat(str(self.db_path))
+                target_exists = True
+            except FileNotFoundError:
+                target_exists = False
+            if target_exists:
+                resolved = self._assert_owned_synthetic_fixture()
+                try:
+                    with closing(sqlite3.connect(resolved, timeout=5.0)) as conn:
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except Exception as exc:
+                    logger.debug("Synthetic fixture WAL checkpoint on close: %s", exc)
 
     def __enter__(self) -> SqliteStateRepository:
         return self
@@ -306,7 +407,10 @@ class SqliteStateRepository(StateRepository):
 
     @contextmanager
     def _connection(self) -> Generator[sqlite3.Connection, None, None]:
-        with closing(sqlite3.connect(self.db_path, timeout=15.0)) as conn:
+        db_target: Path = self.db_path
+        if getattr(self, "_is_owned_synthetic_fixture", False):
+            db_target = self._assert_owned_synthetic_fixture()
+        with closing(sqlite3.connect(db_target, timeout=15.0)) as conn:
             conn.row_factory = sqlite3.Row
             try:
                 yield conn
@@ -429,25 +533,33 @@ class SqliteStateRepository(StateRepository):
         master_rows = conn.execute(
             "SELECT type, name, tbl_name FROM main.sqlite_master WHERE name NOT LIKE 'sqlite_%'"
         ).fetchall()
-        existing_tables = {str(r["name"]) for r in master_rows if str(r["type"]).lower() == "table"}
-        existing_indexes = {str(r["name"]) for r in master_rows if str(r["type"]).lower() == "index"}
+        existing_tables_by_lower = {
+            str(r["name"]).lower(): str(r["name"])
+            for r in master_rows
+            if str(r["type"]).lower() == "table"
+        }
+        existing_tables = set(existing_tables_by_lower.keys())
+        existing_indexes = {str(r["name"]).lower() for r in master_rows if str(r["type"]).lower() == "index"}
 
-        if FORBIDDEN_STAGING_JOURNAL_TABLE in existing_tables:
+        if FORBIDDEN_STAGING_JOURNAL_TABLE.lower() in existing_tables:
             raise SchemaMigrationError(
                 "Default Schema v6 initialization refused: staging_run_journal present."
             )
-        if any(t in existing_tables for t in APPLICATION_V7_ONLY_TABLES):
+        if any(t.lower() in existing_tables for t in APPLICATION_V7_ONLY_TABLES):
             raise SchemaMigrationError(
                 "Default Schema v6 initialization refused: Application v7 table digest_batches present."
             )
-        if any(idx in existing_indexes for idx in APPLICATION_V7_ONLY_INDEXES):
+        if any(idx.lower() in existing_indexes for idx in APPLICATION_V7_ONLY_INDEXES):
             raise SchemaMigrationError(
                 "Default Schema v6 initialization refused: Application v7 indexes present."
             )
         for tbl, forbidden_cols in APPLICATION_V7_ONLY_COLUMNS.items():
-            if tbl in existing_tables:
-                cols = {str(r["name"]) for r in conn.execute(f"PRAGMA main.table_info({tbl})").fetchall()}
-                overlap = sorted(cols & forbidden_cols)
+            tbl_lower = tbl.lower()
+            if tbl_lower in existing_tables:
+                actual_tbl = existing_tables_by_lower[tbl_lower]
+                cols = {str(r["name"]).lower() for r in conn.execute(f"PRAGMA main.table_info({actual_tbl})").fetchall()}
+                forbidden_lower = {c.lower() for c in forbidden_cols}
+                overlap = sorted(cols & forbidden_lower)
                 if overlap:
                     raise SchemaMigrationError(
                         f"Default Schema v6 initialization refused: Application v7 columns present on {tbl}: {overlap}."
@@ -462,7 +574,10 @@ class SqliteStateRepository(StateRepository):
 
     def _init_db(self) -> None:
         """Create default Schema v6 tables, indexes, and run migrations atomically."""
-        with closing(sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)) as conn:
+        db_target: Path = self.db_path
+        if getattr(self, "_is_owned_synthetic_fixture", False):
+            db_target = self._assert_owned_synthetic_fixture()
+        with closing(sqlite3.connect(db_target, timeout=15.0, isolation_level=None)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA synchronous = NORMAL;")
@@ -504,7 +619,8 @@ class SqliteStateRepository(StateRepository):
 
     def _init_application_v7_db(self) -> None:
         """Initialize fresh Application Schema v7 inside an atomic BEGIN IMMEDIATE transaction."""
-        with closing(sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)) as conn:
+        resolved = self._assert_owned_synthetic_fixture()
+        with closing(sqlite3.connect(resolved, timeout=15.0, isolation_level=None)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA synchronous = NORMAL;")
@@ -547,8 +663,8 @@ class SqliteStateRepository(StateRepository):
 
     def upgrade_owned_synthetic_fixture_to_v7(self) -> dict[str, Any]:
         """Atomically upgrade an owned exact Historical v6 synthetic SQLite fixture to Application v7."""
-        self._assert_owned_synthetic_fixture()
-        with closing(sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)) as conn:
+        resolved = self._assert_owned_synthetic_fixture()
+        with closing(sqlite3.connect(resolved, timeout=15.0, isolation_level=None)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN IMMEDIATE;")
             try:

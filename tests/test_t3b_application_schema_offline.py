@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -39,7 +40,18 @@ from efso_radar.backup.restore import (
     verify_restore_archive,
     verify_staging_database,
 )
-from efso_radar.domain import DeliveryStateError
+from efso_radar.domain import (
+    Article,
+    DeliveryStateError,
+    EditorialAssessment,
+    EditorialDisposition,
+    EditorialKind,
+    Market,
+    StoryCategory,
+    SuggestedFormat,
+    VerificationStatus,
+    utc_now,
+)
 from efso_radar.repositories import (
     APPLICATION_SCHEMA_V7_VERSION,
     CURRENT_SCHEMA_VERSION,
@@ -95,6 +107,9 @@ class MockHranaFaultTransport(httpx.MockTransport):
         rollback_mode: str = "normal",
         commit_mode: str = "normal",
         omit_begin_baton: bool = False,
+        omit_stage2_baton: bool = False,
+        truncate_results_on_sql_substring: str | None = None,
+        truncate_only_in_tx: bool = False,
     ):
         self.conn = conn
         self.fail_sql_substring = fail_sql_substring
@@ -103,6 +118,9 @@ class MockHranaFaultTransport(httpx.MockTransport):
         self.rollback_mode = rollback_mode
         self.commit_mode = commit_mode
         self.omit_begin_baton = omit_begin_baton
+        self.omit_stage2_baton = omit_stage2_baton
+        self.truncate_results_on_sql_substring = truncate_results_on_sql_substring
+        self.truncate_only_in_tx = truncate_only_in_tx
 
         self.request_count = 0
         self.commit_requests = 0
@@ -196,6 +214,41 @@ class MockHranaFaultTransport(httpx.MockTransport):
                 return httpx.Response(503, json={"error": "Service Unavailable"})
             if self.commit_mode == "malformed_json":
                 return httpx.Response(200, content=b"{not-valid-json")
+            if self.commit_mode == "bad_close":
+                self.conn.commit()
+                return httpx.Response(
+                    200,
+                    json={
+                        "baton": None,
+                        "results": [
+                            {
+                                "type": "ok",
+                                "response": {
+                                    "type": "execute",
+                                    "result": {"cols": [], "rows": [], "affected_row_count": 0},
+                                },
+                            },
+                            {"type": "error", "error": {"code": "HRANA_ERROR", "message": "commit close failed"}},
+                        ],
+                    },
+                )
+            if self.commit_mode == "missing_close":
+                self.conn.commit()
+                return httpx.Response(
+                    200,
+                    json={
+                        "baton": None,
+                        "results": [
+                            {
+                                "type": "ok",
+                                "response": {
+                                    "type": "execute",
+                                    "result": {"cols": [], "rows": [], "affected_row_count": 0},
+                                },
+                            },
+                        ],
+                    },
+                )
 
         if "ROLLBACK" in sqls_in_batch:
             self.rollback_requests += 1
@@ -203,6 +256,23 @@ class MockHranaFaultTransport(httpx.MockTransport):
                 raise httpx.ReadTimeout("Simulated timeout during ROLLBACK", request=request)
             if self.rollback_mode == "http_500":
                 return httpx.Response(500, json={"error": "Internal Server Error"})
+            if self.rollback_mode == "missing_close":
+                self.conn.rollback()
+                return httpx.Response(
+                    200,
+                    json={
+                        "baton": None,
+                        "results": [
+                            {
+                                "type": "ok",
+                                "response": {
+                                    "type": "execute",
+                                    "result": {"cols": [], "rows": [], "affected_row_count": 0},
+                                },
+                            },
+                        ],
+                    },
+                )
             if self.rollback_mode == "nonempty_rows":
                 self.conn.rollback()
                 return httpx.Response(
@@ -245,7 +315,10 @@ class MockHranaFaultTransport(httpx.MockTransport):
                 )
 
         has_close = any(r.get("type") == "close" for r in requests_list)
-        out_baton = None if (has_close or self.omit_begin_baton) else (in_baton or "mock-baton-t3b1a")
+        if has_close or self.omit_begin_baton or (self.omit_stage2_baton and in_baton is not None):
+            out_baton = None
+        else:
+            out_baton = in_baton or "mock-baton-t3b1a"
         results: list[dict] = []
 
         for req in requests_list:
@@ -269,6 +342,13 @@ class MockHranaFaultTransport(httpx.MockTransport):
                     )
             elif req_type == "close":
                 results.append({"type": "ok", "response": {"type": "close"}})
+
+        if (
+            self.truncate_results_on_sql_substring
+            and any(self.truncate_results_on_sql_substring.lower() in s.lower() for s in sqls_in_batch)
+            and (not self.truncate_only_in_tx or "BEGIN" in sqls_in_batch or in_baton is not None)
+        ):
+            results = results[:-1]
 
         return httpx.Response(200, json={"baton": out_baton, "results": results})
 
@@ -705,7 +785,7 @@ class TestApplicationSchemaV7ContractsAndMigrations(unittest.TestCase):
                     "url": "https://example.test/art-1",
                     "canonical_url": None,
                     "source": "Wire",
-                    "market": "GLOBAL",
+                    "market": "EN",
                     "published_at": "2026-12-01T06:00:00+00:00",
                     "snippet": "Short snippet",
                 }
@@ -1052,6 +1132,7 @@ class TestApplicationSchemaV7ContractsAndMigrations(unittest.TestCase):
             race_repo.upgrade_v6_to_application_v7_synthetic()
         self.assertEqual(race_transport.commit_requests, 0)
         self.assertGreaterEqual(race_transport.rollback_requests, 1)
+        self.assertEqual(race_transport.write_sqls, [])
         # staging_run_journal created by competitor remains untouched and v7 digest_batches was rolled back
         tbls = {r[0] for r in race_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         self.assertIn("staging_run_journal", tbls)
@@ -1228,6 +1309,466 @@ class TestApplicationSchemaV7ContractsAndMigrations(unittest.TestCase):
             self.assertEqual(rb_gate.phase, SchemaPhase.V6_BASELINE_OFFLINE)
         rb_preflight = CloudPreflightValidator(rolled_back_repo).validate()
         self.assertTrue(rb_preflight.success)
+
+    def test_13_p1_1_staged_tx_fencing_and_unknown_latch_contracts(self):
+        """Verify Stage 1 in-TX preflight fence (0 DDL/DML on stale state), rollback+UNKNOWN ACK rules, and bypass denial."""
+        # 1. Stale starting profile triggers Stage 1 fence abort on fresh init with ZERO DDL/DML dispatched
+        init_conn = sqlite3.connect(":memory:")
+        self.addCleanup(init_conn.close)
+        race_init_t = MockHranaFaultTransport(
+            init_conn,
+            mutate_on_request_index=3,  # inspect uses 2 SELECTs; req #3 is Stage 1 BEGIN
+            mutate_sql="CREATE TABLE concurrent_winner (id TEXT PRIMARY KEY);",
+        )
+        init_repo = TursoStateRepository.create_synthetic_v7_fixture(
+            "https://stale-init.test", "synth", transport=race_init_t, init_mode="none"
+        )
+        with self.assertRaises(SchemaMigrationError):
+            init_repo.initialize_application_v7_synthetic()
+        self.assertEqual(race_init_t.write_sqls, [])
+        self.assertEqual(race_init_t.commit_requests, 0)
+        self.assertGreaterEqual(race_init_t.rollback_requests, 1)
+
+        # 2. Statement error + rollback failure (http_500, timeout, bad_close, missing_close, nonempty_rows) -> UNKNOWN
+        for rb_mode in ("http_500", "timeout", "bad_close", "missing_close", "nonempty_rows"):
+            with self.subTest(stmt_plus_rollback_mode=rb_mode):
+                conn = sqlite3.connect(":memory:")
+                for ddl in get_schema_v6_init_statements():
+                    conn.execute(ddl)
+                conn.execute("INSERT INTO schema_migrations VALUES (6, '2026-10-20T10:00:00Z', 'v6')")
+                conn.commit()
+                t = MockHranaFaultTransport(
+                    conn,
+                    fail_sql_substring="idx_notifications_digest_batch_id",
+                    rollback_mode=rb_mode,
+                )
+                repo = TursoStateRepository.create_synthetic_v7_fixture(
+                    "https://stmt-rb-fail.test", "synth", transport=t, init_mode="none"
+                )
+                with self.assertRaises(TursoAmbiguousTransactionError):
+                    repo.upgrade_v6_to_application_v7_synthetic()
+                self.assertEqual(t.commit_requests, 0)
+                conn.close()
+
+        # 3. Malformed/truncated Stage 1 & Stage 2 results, missing baton, COMMIT close failures -> UNKNOWN
+        for case_name, kwargs in (
+            ("missing_begin_baton", {"omit_begin_baton": True}),
+            ("missing_stage2_baton", {"omit_stage2_baton": True}),
+            (
+                "truncated_stage1",
+                {
+                    "truncate_results_on_sql_substring": "PRAGMA main.table_xinfo(processed_articles)",
+                    "truncate_only_in_tx": True,
+                },
+            ),
+            ("truncated_stage2", {"truncate_results_on_sql_substring": "INSERT INTO schema_migrations"}),
+            ("commit_bad_close", {"commit_mode": "bad_close"}),
+            ("commit_missing_close", {"commit_mode": "missing_close"}),
+        ):
+            with self.subTest(malformed_case=case_name):
+                conn = sqlite3.connect(":memory:")
+                for ddl in get_schema_v6_init_statements():
+                    conn.execute(ddl)
+                conn.execute("INSERT INTO schema_migrations VALUES (6, '2026-10-20T10:00:00Z', 'v6')")
+                conn.commit()
+                t = MockHranaFaultTransport(conn, **kwargs)
+                repo = TursoStateRepository.create_synthetic_v7_fixture(
+                    "https://malformed-ack.test", "synth", transport=t, init_mode="none"
+                )
+                with self.assertRaises(TursoAmbiguousTransactionError):
+                    repo.upgrade_v6_to_application_v7_synthetic()
+                if case_name == "truncated_stage1":
+                    self.assertEqual(t.write_sqls, [])
+                # Confirm fresh wrapper reconstruction over same halted transport cannot mutate,
+                # while read-only inspection stays available.
+                fresh_repo = TursoStateRepository.create_synthetic_v7_fixture(
+                    "https://malformed-ack.test", "synth", transport=t, init_mode="none"
+                )
+                before_mut = len(t.write_sqls)
+                with self.assertRaises(TursoAmbiguousTransactionError):
+                    fresh_repo.upgrade_v6_to_application_v7_synthetic()
+                with self.assertRaises(TursoAmbiguousTransactionError):
+                    fresh_repo.initialize_application_v7_synthetic()
+                with self.assertRaises(TursoAmbiguousTransactionError):
+                    fresh_repo._init_db()
+                with self.assertRaises(TursoAmbiguousTransactionError):
+                    fresh_repo.acquire_run_lock("W1", 15)
+                with self.assertRaises(TursoAmbiguousTransactionError):
+                    fresh_repo.client.execute_transaction([("INSERT INTO run_locks VALUES ('k','w','a','b','a')", [])])
+                self.assertEqual(len(t.write_sqls), before_mut)
+                insp = fresh_repo.inspect_schema_readonly_synthetic()
+                self.assertIsNotNone(insp.state)
+                conn.close()
+
+        # 4. Non-httpx post() exception inside execute_staged_transaction -> UNKNOWN (never masked or rolled back blindly)
+        err_conn = sqlite3.connect(":memory:")
+        self.addCleanup(err_conn.close)
+        for ddl in get_schema_v6_init_statements():
+            err_conn.execute(ddl)
+        err_conn.execute("INSERT INTO schema_migrations VALUES (6, '2026-10-20T10:00:00Z', 'v6')")
+        err_conn.commit()
+        err_t = MockHranaFaultTransport(err_conn)
+        err_repo = TursoStateRepository.create_synthetic_v7_fixture(
+            "https://post-crash.test", "synth", transport=err_t, init_mode="none"
+        )
+        orig_post = httpx.Client.post
+
+        def _crash_on_commit(client_self, url, **kw):
+            payload = kw.get("json", {})
+            sqls = [str(r.get("stmt", {}).get("sql", "")).upper() for r in payload.get("requests", []) if r.get("type") == "execute"]
+            if "COMMIT" in sqls:
+                raise RuntimeError("Simulated non-httpx post error during COMMIT")
+            return orig_post(client_self, url, **kw)
+
+        with patch.object(httpx.Client, "post", autospec=True, side_effect=_crash_on_commit):
+            with self.assertRaises(TursoAmbiguousTransactionError):
+                err_repo.upgrade_v6_to_application_v7_synthetic()
+        self.assertIsInstance(err_repo.inspect_schema_readonly_synthetic().state, SchemaProfileState)
+
+    def test_14_p1_2_sqlite_ownership_aliases_and_turso_per_dispatch_guards(self):
+        """Verify SQLite exclusive creation, pre-mkdir rejection, hardlink/reparse alias rejection, and Turso per-dispatch swaps."""
+        # 1. Unauthorized direct v7 constructor fails BEFORE mkdir or filesystem writes
+        unauth_dir = self.root / "never_created_unauth_v7" / "v7.db"
+        with self.assertRaises(DeliveryStateError):
+            SqliteStateRepository(unauth_dir, _init_target_version=7)
+        self.assertFalse(unauth_dir.parent.exists())
+
+        # 2. Pre-existing 0-byte empty file cannot be adopted by create_owned_synthetic_fixture
+        empty_file = self.root / "existing_zero_byte.db"
+        empty_file.touch()
+        with self.assertRaises(DeliveryStateError):
+            SqliteStateRepository.create_owned_synthetic_fixture(empty_file, target_schema_version=7)
+
+        # 3. Hardlink alias rejection (real os.link if supported, plus mocked st_nlink=2 verification)
+        owned_v6 = self.root / "owned_hardlink_v6.db"
+        owned_repo = SqliteStateRepository.create_owned_synthetic_fixture(owned_v6, target_schema_version=6)
+        ownership = owned_repo.get_synthetic_fixture_ownership()
+        link_alias = self.root / "alias_hardlink_v6.db"
+        try:
+            os.link(owned_v6, link_alias)
+            hardlink_created = True
+        except OSError:
+            hardlink_created = False
+
+        if hardlink_created:
+            self.assertEqual(os.lstat(owned_v6).st_nlink, 2)
+            with self.assertRaises(DeliveryStateError):
+                with owned_repo._connection():
+                    pass
+            with self.assertRaises(DeliveryStateError):
+                owned_repo.upgrade_owned_synthetic_fixture_to_v7()
+            with self.assertRaises(DeliveryStateError):
+                SqliteStateRepository.reopen_owned_synthetic_v7_fixture(ownership)
+            with self.assertRaises(DeliveryStateError):
+                owned_repo.close()
+            link_alias.unlink(missing_ok=True)
+            owned_repo.close()
+        else:
+            # Deterministic fallback verification when OS/FS disables hardlinks
+            real_lstat = os.lstat
+
+            def _fake_hardlink_lstat(p, *a, **kw):
+                st_res = real_lstat(p, *a, **kw)
+                if Path(str(p)) == owned_v6.resolve():
+                    vals = list(st_res)
+                    vals[3] = 2  # st_nlink = 2
+                    return os.stat_result(vals)
+                return st_res
+
+            with patch("os.lstat", side_effect=_fake_hardlink_lstat):
+                with self.assertRaises(DeliveryStateError):
+                    with owned_repo._connection():
+                        pass
+                with self.assertRaises(DeliveryStateError):
+                    SqliteStateRepository.reopen_owned_synthetic_v7_fixture(ownership)
+            owned_repo.close()
+
+        # 4. Windows reparse-point/junction rejection before mkdir when platform defines FILE_ATTRIBUTE_REPARSE_POINT
+        reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        if reparse_attr:
+            junc_path = self.root / "junction_dir" / "new_sub" / "v7.db"
+            real_lstat = os.lstat
+
+            class _ReparseStat:
+                st_mode = stat.S_IFDIR
+                st_nlink = 1
+                st_file_attributes = reparse_attr
+
+            def _fake_reparse_lstat(p, *a, **kw):
+                if Path(str(p)).name == "junction_dir":
+                    return _ReparseStat()
+                return real_lstat(p, *a, **kw)
+
+            with patch("os.lstat", side_effect=_fake_reparse_lstat):
+                with patch("pathlib.Path.mkdir", side_effect=AssertionError("mkdir must not execute on reparse path")):
+                    with self.assertRaises(DeliveryStateError):
+                        SqliteStateRepository.create_owned_synthetic_fixture(junc_path, target_schema_version=7)
+
+        # 5. Turso per-dispatch URL/token/header/mounts/transport swap BEFORE metadata reads & mid-TX
+        backing = sqlite3.connect(":memory:")
+        self.addCleanup(backing.close)
+        pinned_t = MockHranaFaultTransport(backing)
+        other_t = MockHranaFaultTransport(backing)
+        repo = TursoStateRepository.create_synthetic_v7_fixture(
+            "https://per-dispatch.test", "synth-tok", transport=pinned_t, init_mode="v6"
+        )
+        client_obj = repo.client._get_client()
+        orig_auth_hdr = client_obj.headers["Authorization"]
+        reqs_baseline = pinned_t.request_count
+
+        with patch.object(httpx.Client, "post", side_effect=AssertionError("No HTTP dispatch allowed on swapped fixture")):
+            # Swap auth_token -> denied on inspect_schema_readonly_synthetic
+            repo.client.auth_token = "evil-token"
+            with self.assertRaises(PermissionError):
+                repo.inspect_schema_readonly_synthetic()
+            repo.client.auth_token = "synth-tok"
+
+            # Swap Authorization header -> denied on inspect
+            client_obj.headers["Authorization"] = "Bearer wrong-token"
+            with self.assertRaises(PermissionError):
+                repo.inspect_schema_readonly_synthetic()
+            client_obj.headers["Authorization"] = orig_auth_hdr
+
+            # Swap pipeline_url -> denied on inspect
+            repo.client.pipeline_url = "https://other-host.test/v2/pipeline"
+            with self.assertRaises(PermissionError):
+                repo.inspect_schema_readonly_synthetic()
+            repo.client.pipeline_url = "https://per-dispatch.test/v2/pipeline"
+
+            # Inject _mounts -> denied on inspect
+            client_obj._mounts = {"https://": other_t}  # type: ignore[attr-defined]
+            with self.assertRaises(PermissionError):
+                repo.inspect_schema_readonly_synthetic()
+            client_obj._mounts = {}  # type: ignore[attr-defined]
+
+        self.assertEqual(pinned_t.request_count, reqs_baseline)
+        self.assertEqual(other_t.request_count, 0)
+
+        # Swap transport mid-TX inside _extra_pre_commit_validator -> converts unsafe COMMIT/ROLLBACK guard
+        # failure to TursoAmbiguousTransactionError with 0 requests dispatched on swapped transport
+        def _swap_mid_tx(_results):
+            repo.client._get_client()._transport = other_t  # type: ignore[attr-defined]
+
+        with self.assertRaises(TursoAmbiguousTransactionError):
+            repo.upgrade_v6_to_application_v7_synthetic(_extra_pre_commit_validator=_swap_mid_tx)
+        self.assertEqual(other_t.request_count, 0)
+
+    def test_15_p1_3_case_sensitive_sql_literals_collation_constraints_and_mixed_case_markers(self):
+        """Verify exact case-sensitive SQL literals, index collations/constraints, and mixed-case v7/journal rejection."""
+        # 1. Change CHECK string literal 'PRIMARY_EDITOR' -> 'primary_editor' via writable_schema (same 16/151/20 counts)
+        lit_path = self.root / "literal_case_drift.db"
+        lit_repo = SqliteStateRepository.create_owned_synthetic_fixture(lit_path, target_schema_version=7)
+        self.addCleanup(lit_repo.close)
+        with lit_repo._connection() as conn:
+            orig_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='digest_batches'"
+            ).fetchone()[0]
+        drifted_sql = orig_sql.replace("'PRIMARY_EDITOR'", "'primary_editor'")
+        self.assertNotEqual(orig_sql, drifted_sql)
+        with lit_repo._connection() as conn:
+            conn.execute("PRAGMA writable_schema = ON")
+            conn.execute("UPDATE sqlite_master SET sql = ? WHERE type='table' AND name='digest_batches'", (drifted_sql,))
+            conn.execute("PRAGMA writable_schema = OFF")
+        insp_lit = lit_repo.inspect_schema_readonly()
+        self.assertEqual((insp_lit.tables_count, insp_lit.columns_count, insp_lit.explicit_indexes_count), (16, 151, 20))
+        self.assertNotEqual(insp_lit.state, SchemaProfileState.EXACT_APPLICATION_V7)
+
+        # 2. Index with COLLATE NOCASE (same 16/151/20 counts) rejected on SQLite and Turso
+        coll_path = self.root / "collation_drift.db"
+        coll_repo = SqliteStateRepository.create_owned_synthetic_fixture(coll_path, target_schema_version=7)
+        self.addCleanup(coll_repo.close)
+        with coll_repo._connection() as conn:
+            conn.execute("DROP INDEX idx_notifications_digest_batch_id")
+            conn.execute(
+                "CREATE INDEX idx_notifications_digest_batch_id ON notifications (digest_batch_id COLLATE NOCASE)"
+            )
+        insp_coll = coll_repo.inspect_schema_readonly()
+        self.assertEqual((insp_coll.tables_count, insp_coll.columns_count, insp_coll.explicit_indexes_count), (16, 151, 20))
+        self.assertNotEqual(insp_coll.state, SchemaProfileState.EXACT_APPLICATION_V7)
+
+        turso_backing = sqlite3.connect(":memory:")
+        self.addCleanup(turso_backing.close)
+        t_coll = MockHranaFaultTransport(turso_backing)
+        t_repo = TursoStateRepository.create_synthetic_v7_fixture(
+            "https://collation-turso.test", "synth", transport=t_coll, init_mode="v7"
+        )
+        turso_backing.execute("DROP INDEX idx_notifications_digest_batch_id")
+        turso_backing.execute(
+            "CREATE INDEX idx_notifications_digest_batch_id ON notifications (digest_batch_id COLLATE NOCASE)"
+        )
+        turso_backing.commit()
+        self.assertNotEqual(t_repo.inspect_schema_readonly_synthetic().state, SchemaProfileState.EXACT_APPLICATION_V7)
+
+        # 3. Extra UNIQUE constraint (dropped index + replaced with extra unique constraint) rejected
+        extra_uq_path = self.root / "extra_uq_drift.db"
+        uq_repo = SqliteStateRepository.create_owned_synthetic_fixture(extra_uq_path, target_schema_version=7)
+        self.addCleanup(uq_repo.close)
+        with uq_repo._connection() as conn:
+            non_uq_idx = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='stories' AND sql IS NOT NULL LIMIT 1"
+            ).fetchone()[0]
+            conn.execute(f"DROP INDEX {non_uq_idx}")
+            conn.execute(f"CREATE UNIQUE INDEX {non_uq_idx} ON stories (story_id)")
+        insp_uq = uq_repo.inspect_schema_readonly()
+        self.assertEqual((insp_uq.tables_count, insp_uq.columns_count, insp_uq.explicit_indexes_count), (16, 151, 20))
+        self.assertNotEqual(insp_uq.state, SchemaProfileState.EXACT_APPLICATION_V7)
+
+        # 4. Mixed-case forbidden markers refused by default-v6 SQLite and Turso with 0 writes
+        mixed_sql_path = self.root / "mixed_case_v6_refuse.db"
+        m_repo = SqliteStateRepository.create_owned_synthetic_fixture(mixed_sql_path, target_schema_version=6)
+        m_repo.close()
+        with closing(sqlite3.connect(mixed_sql_path)) as mconn:
+            mconn.execute("CREATE TABLE Staging_Run_Journal (run_id TEXT PRIMARY KEY)")
+            mconn.commit()
+        before_bytes = mixed_sql_path.read_bytes()
+        with self.assertRaises(SchemaMigrationError):
+            SqliteStateRepository(mixed_sql_path)
+        self.assertEqual(mixed_sql_path.read_bytes(), before_bytes)
+
+        turso_mixed = sqlite3.connect(":memory:")
+        self.addCleanup(turso_mixed.close)
+        for ddl in get_schema_v6_init_statements():
+            turso_mixed.execute(ddl)
+        turso_mixed.execute("ALTER TABLE notifications ADD COLUMN Digest_Batch_ID TEXT")
+        turso_mixed.commit()
+        mt = MockHranaFaultTransport(turso_mixed)
+        with self.assertRaises(SchemaMigrationError):
+            TursoStateRepository("https://mixed-v6.test", "synth", transport=mt, init_schema=True)
+        self.assertEqual(mt.write_sqls, [])
+
+    def test_16_p1_4_domain_enum_and_strict_json_validation(self):
+        """Verify domain enum coverage via Article.create/EditorialAssessment and rejection of aliases/NaN/dup keys."""
+        now = utc_now()
+        for market in (Market.TR, Market.EN):
+            art = Article.create(
+                url="https://wire.example.test/story-1",
+                title="Confirmed Event",
+                source="Anadolu Wire",
+                market=market,
+                published_at=now,
+                snippet="Verified factual summary.",
+                canonical_url="https://wire.example.test/canonical-1",
+            )
+            cm_payload = {
+                "schema_version": 1,
+                "reliability_score": 0.92,
+                "priority_reasons": ["verified_wire"],
+                "cluster_article_ids": [art.id],
+                "cluster_size": 1,
+                "cluster_publishers": [art.source],
+                "cluster_headlines": [art.title],
+                "cluster_supporting_articles": [
+                    {
+                        "id": art.id,
+                        "title": art.title,
+                        "url": art.url,
+                        "source": art.source,
+                        "market": art.market.value,
+                        "published_at": art.published_at.isoformat(),
+                        "reliability_score": 0.92,
+                    }
+                ],
+            }
+            self.assertEqual(validate_candidate_metadata_payload(cm_payload)["schema_version"], 1)
+
+            for ver_status in VerificationStatus:
+                for disp in (*list(EditorialDisposition), None):
+                    ea = EditorialAssessment(
+                        assessment_id=f"ASM-{market.value}-{ver_status.value}",
+                        story_id="STORY-1",
+                        kind=EditorialKind.NEW,
+                        score=84,
+                        headline_tr="Dogrulanmis Haber",
+                        cover_title_tr="KAPAK",
+                        caption_idea_tr="Kisa aciklama",
+                        why_efso_tr="Onemli gelisme",
+                        suggested_format=SuggestedFormat.POST,
+                        category=StoryCategory.GLOBAL,
+                        article_ids=[art.id],
+                        verification_status=ver_status,
+                        is_publishable=True,
+                        source_urls=[art.url],
+                        supporting_articles=[art],
+                        created_at=now,
+                        disposition=disp,
+                    )
+                    ea_payload: dict = {
+                        "schema_version": 1,
+                        "article_ids": list(ea.article_ids),
+                        "verification_status": ea.verification_status.value,
+                        "is_publishable": ea.is_publishable,
+                        "source_urls": list(ea.source_urls),
+                        "supporting_articles": [
+                            {
+                                "id": art.id,
+                                "title": art.title,
+                                "url": art.url,
+                                "canonical_url": art.canonical_url,
+                                "source": art.source,
+                                "market": art.market.value,
+                                "published_at": art.published_at.isoformat(),
+                                "snippet": art.snippet,
+                            }
+                        ],
+                    }
+                    if ea.disposition is not None:
+                        ea_payload["disposition"] = ea.disposition.value
+                    validated = validate_editorial_assessment_payload(ea_payload)
+                    self.assertEqual(validated["verification_status"], ver_status.value)
+
+        base_ea = {
+            "schema_version": 1,
+            "article_ids": ["ART-1"],
+            "verification_status": "OFFICIAL_CONFIRMATION",
+            "is_publishable": True,
+            "source_urls": ["https://example.test/a1"],
+            "supporting_articles": [
+                {
+                    "id": "ART-1",
+                    "title": "Title",
+                    "url": "https://example.test/a1",
+                    "canonical_url": None,
+                    "source": "Wire",
+                    "market": "TR",
+                    "published_at": "2026-12-01T06:00:00+00:00",
+                    "snippet": "Snippet",
+                }
+            ],
+        }
+        # Reject invented verification_status, disposition, market, bad URLs, naive dates
+        for bad_payload in (
+            {**base_ea, "verification_status": "OFFICIAL_OR_PRIMARY"},
+            {**base_ea, "verification_status": "MULTI_SOURCE_CONFIRMED"},
+            {**base_ea, "verification_status": "SENSITIVE_PERSONAL_HEALTH"},
+            {**base_ea, "verification_status": "official_confirmation"},
+            {**base_ea, "disposition": "PUBLISHABLE"},
+            {**base_ea, "disposition": "HOLD_VERIFICATION"},
+            {**base_ea, "disposition": "digest"},
+            {**base_ea, "source_urls": ["ftp://example.test/bad"]},
+            {
+                **base_ea,
+                "supporting_articles": [{**base_ea["supporting_articles"][0], "market": "GLOBAL"}],
+            },
+            {
+                **base_ea,
+                "supporting_articles": [{**base_ea["supporting_articles"][0], "published_at": "2026-12-01T06:00:00"}],
+            },
+        ):
+            with self.assertRaises(SchemaPayloadValidationError):
+                validate_editorial_assessment_payload(bad_payload)
+
+        # Reject duplicate JSON keys and non-standard NaN/Infinity tokens in JSON strings & floats
+        dup_ea_json = '{"schema_version":1,"schema_version":1,"article_ids":["A"],"verification_status":"OFFICIAL_CONFIRMATION","is_publishable":true}'
+        with self.assertRaises(SchemaPayloadValidationError):
+            validate_editorial_assessment_payload(dup_ea_json)
+
+        nan_cm_json = '{"schema_version":1,"reliability_score":NaN}'
+        with self.assertRaises(SchemaPayloadValidationError):
+            validate_candidate_metadata_payload(nan_cm_json)
+        with self.assertRaises(SchemaPayloadValidationError):
+            validate_candidate_metadata_payload({"schema_version": 1, "reliability_score": float("inf")})
+        with self.assertRaises(SchemaPayloadValidationError):
+            compute_digest_snapshot_sha256({"schema_version": 1, "bad": float("nan")})
 
 
 if __name__ == "__main__":

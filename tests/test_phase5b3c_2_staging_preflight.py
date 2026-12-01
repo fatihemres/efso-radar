@@ -420,6 +420,27 @@ class TestPhase5B3C2StagingPreflight(unittest.TestCase):
         self.assertTrue(any("digest_batch_id" in err for err in report.errors))
         self.assertTrue(any("idx_notifications_digest_batch_id" in err for err in report.errors))
 
+    def test_06d_preflight_rejects_mixed_case_v7_and_journal_objects(self):
+        """Schema v6 staging preflight rejects mixed-case v7/journal object identifiers non-mutatingly."""
+        with self.sqlite_repo._connection() as conn:
+            conn.execute("ALTER TABLE notifications ADD COLUMN Digest_Batch_ID TEXT")
+            conn.execute(
+                "CREATE INDEX IDX_NOTIFICATIONS_DIGEST_BATCH_ID ON notifications (Digest_Batch_ID)"
+            )
+            conn.execute("CREATE TABLE Staging_Run_Journal (run_id TEXT PRIMARY KEY)")
+            conn.execute("CREATE TABLE DIGEST_BATCHES (batch_id TEXT PRIMARY KEY)")
+
+        report = CloudPreflightValidator(self.sqlite_repo).validate()
+
+        self.assertFalse(report.success)
+        self.assertTrue(report.is_non_mutating)
+        self.assertEqual(report.schema_version, 6)
+        joined = "\n".join(report.errors).lower()
+        self.assertIn("staging_run_journal", joined)
+        self.assertIn("digest_batches", joined)
+        self.assertIn("digest_batch_id", joined)
+        self.assertIn("idx_notifications_digest_batch_id", joined)
+
     def test_07_preflight_detects_corrupt_delivery_status(self):
         """Preflight flags data integrity issue if unexpected delivery status exists in outbox."""
         with self.sqlite_repo._connection() as conn:

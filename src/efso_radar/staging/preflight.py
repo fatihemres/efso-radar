@@ -408,13 +408,14 @@ class CloudPreflightValidator:
         existing_tables: dict[str, str] = {
             r["name"]: (r.get("sql") or "") for r in table_rows if r.get("name")
         }
+        existing_tables_lower = {name.lower() for name in existing_tables}
 
-        if FORBIDDEN_STAGING_JOURNAL_TABLE in existing_tables:
+        if FORBIDDEN_STAGING_JOURNAL_TABLE.lower() in existing_tables_lower:
             report.errors.append(
                 f"Unexpected staging candidate table '{FORBIDDEN_STAGING_JOURNAL_TABLE}' found in Schema v6 preflight."
             )
         for v7_tbl in sorted(APPLICATION_V7_ONLY_TABLES):
-            if v7_tbl in existing_tables:
+            if v7_tbl.lower() in existing_tables_lower:
                 report.errors.append(
                     f"Unapproved Application v7 table '{v7_tbl}' found during Schema v6 preflight."
                 )
@@ -435,8 +436,9 @@ class CloudPreflightValidator:
                 if missing_for_table:
                     report.missing_columns[table_name] = missing_for_table
 
-                v7_cols = APPLICATION_V7_ONLY_COLUMNS.get(table_name, frozenset())
-                unexpected_v7_cols = sorted(set(actual_cols_map.keys()) & v7_cols)
+                v7_cols_lower = {c.lower() for c in APPLICATION_V7_ONLY_COLUMNS.get(table_name, frozenset())}
+                actual_cols_lower = {c.lower() for c in actual_cols_map.keys()}
+                unexpected_v7_cols = sorted(actual_cols_lower & v7_cols_lower)
                 if unexpected_v7_cols:
                     report.errors.append(
                         f"Unapproved Application v7 columns on {table_name} during Schema v6 preflight: {', '.join(unexpected_v7_cols)}"
@@ -466,7 +468,9 @@ class CloudPreflightValidator:
             try:
                 idx_rows = execute_read_query(self.repo, f"PRAGMA index_list({table_name})")
                 actual_indexes = {r["name"] for r in idx_rows if r.get("name")}
-                unexpected_v7_idxs = sorted(actual_indexes & APPLICATION_V7_ONLY_INDEXES)
+                actual_indexes_lower = {idx.lower() for idx in actual_indexes}
+                v7_idxs_lower = {idx.lower() for idx in APPLICATION_V7_ONLY_INDEXES}
+                unexpected_v7_idxs = sorted(actual_indexes_lower & v7_idxs_lower)
                 if unexpected_v7_idxs:
                     report.errors.append(
                         f"Unapproved Application v7 indexes on {table_name} during Schema v6 preflight: {', '.join(unexpected_v7_idxs)}"

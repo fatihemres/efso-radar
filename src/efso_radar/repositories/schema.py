@@ -13,9 +13,13 @@ from functools import lru_cache
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
 from typing import Any, NamedTuple, Optional
+from urllib.parse import urlparse
+
+from efso_radar.domain import EditorialDisposition, Market, VerificationStatus
 
 logger = logging.getLogger("efso-radar.repository.schema")
 
@@ -784,11 +788,99 @@ def get_application_v7_init_statements(*, if_not_exists: bool = False) -> list[s
     return table_stmts + all_indexes
 
 
-def _normalize_sql_ddl(sql: str) -> str:
-    """Normalize DDL whitespace and optional IF NOT EXISTS clause for deterministic comparison."""
-    cleaned = re.sub(r"\bCREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\b", "CREATE TABLE", sql.strip(), flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s+", " ", cleaned)
-    return cleaned.rstrip(";").strip().lower()
+def _tokenize_sql_preserving_literals(sql: str) -> list[str]:
+    """Tokenize SQL DDL preserving single-quoted string literals verbatim (case & content)."""
+    tokens: list[str] = []
+    n = len(sql)
+    i = 0
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+        # Line comment --
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        # Block comment /* ... */
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        # Single-quoted string literal: preserve verbatim including exact case
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            tokens.append(sql[i:j])
+            i = j
+            continue
+        # Quoted identifiers: "...", [...], `...`
+        if ch in ('"', "`", "["):
+            close_ch = "]" if ch == "[" else ch
+            j = i + 1
+            ident_parts: list[str] = []
+            while j < n:
+                if sql[j] == close_ch:
+                    if ch != "[" and j + 1 < n and sql[j + 1] == close_ch:
+                        ident_parts.append(close_ch)
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                ident_parts.append(sql[j])
+                j += 1
+            ident = "".join(ident_parts)
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident):
+                tokens.append(ident.lower())
+            else:
+                tokens.append(f'"{ident.lower()}"')
+            i = j
+            continue
+        # Two-char operators
+        if i + 1 < n and sql[i : i + 2] in ("!=", "<>", "<=", ">=", "||"):
+            tokens.append(sql[i : i + 2])
+            i += 2
+            continue
+        # Single-char punctuation
+        if ch in ("(", ")", ",", ";", "=", "<", ">"):
+            tokens.append(ch)
+            i += 1
+            continue
+        # Unquoted keyword / identifier / numeric literal
+        j = i
+        while j < n and not sql[j].isspace() and sql[j] not in ("(", ")", ",", ";", "=", "<", ">", "'", '"', "`", "["):
+            if sql[j] == "-" and j + 1 < n and sql[j + 1] == "-":
+                break
+            if sql[j] == "/" and j + 1 < n and sql[j + 1] == "*":
+                break
+            if sql[j] in ("!", "|") and j + 1 < n and sql[j + 1] in ("=", "|"):
+                break
+            j += 1
+        tokens.append(sql[i:j].lower())
+        i = j
+
+    while tokens and tokens[-1] == ";":
+        tokens.pop()
+    if len(tokens) >= 5 and tokens[:5] == ["create", "table", "if", "not", "exists"]:
+        tokens = ["create", "table"] + tokens[5:]
+    elif len(tokens) >= 5 and tokens[:5] == ["create", "index", "if", "not", "exists"]:
+        tokens = ["create", "index"] + tokens[5:]
+    elif len(tokens) >= 6 and tokens[:6] == ["create", "unique", "index", "if", "not", "exists"]:
+        tokens = ["create", "unique", "index"] + tokens[6:]
+    return tokens
+
+
+def _normalize_sql_ddl_preserving_literals(sql: str) -> str:
+    """Normalize SQL DDL structure/keywords while keeping string literals strictly case-sensitive."""
+    return " ".join(_tokenize_sql_preserving_literals(sql))
 
 
 def _normalize_col_tuple(row: dict[str, Any] | sqlite3.Row) -> tuple[int, str, str, int, Optional[str], int, int]:
@@ -808,7 +900,8 @@ def _normalize_col_tuple(row: dict[str, Any] | sqlite3.Row) -> tuple[int, str, s
 class _CanonicalTableSpec:
     columns: tuple[tuple[int, str, str, int, Optional[str], int, int], ...]
     foreign_keys: tuple[tuple[str, str, str, str, str, str], ...]
-    unique_index_col_sets: frozenset[tuple[str, ...]]
+    unique_index_specs: frozenset[tuple[int, tuple[tuple[str, int, str], ...]]]
+    normalized_ddl: str
 
 
 @dataclass(frozen=True)
@@ -818,7 +911,7 @@ class _CanonicalSchemaProfile:
     expected_column_count: int
     expected_explicit_index_count: int
     tables: dict[str, _CanonicalTableSpec]
-    explicit_indexes: dict[str, tuple[str, int, int, tuple[tuple[str, int, str], ...]]]
+    explicit_indexes: dict[str, tuple[str, int, int, tuple[tuple[str, int, str], ...], str]]
     canonical_histories: frozenset[tuple[int, ...]]
     normalized_digest_batches_ddl: Optional[str] = None
 
@@ -854,7 +947,7 @@ def _extract_profile_from_ddl(
         ).fetchall()
 
         table_sqls: dict[str, str] = {}
-        explicit_idx_meta: dict[str, str] = {}
+        explicit_idx_meta: dict[str, tuple[str, str]] = {}
         for row in master_rows:
             obj_type = str(row["type"])
             obj_name = str(row["name"])
@@ -863,10 +956,13 @@ def _extract_profile_from_ddl(
             if obj_type == "table":
                 table_sqls[obj_name] = str(row["sql"] or "")
             elif obj_type == "index" and row["sql"] is not None:
-                explicit_idx_meta[obj_name] = str(row["tbl_name"])
+                explicit_idx_meta[obj_name] = (
+                    str(row["tbl_name"]),
+                    _normalize_sql_ddl_preserving_literals(str(row["sql"])),
+                )
 
         tables: dict[str, _CanonicalTableSpec] = {}
-        explicit_indexes: dict[str, tuple[str, int, int, tuple[tuple[str, int, str], ...]]] = {}
+        explicit_indexes: dict[str, tuple[str, int, int, tuple[tuple[str, int, str], ...], str]] = {}
         total_cols = 0
 
         for tbl in sorted(table_sqls):
@@ -892,7 +988,7 @@ def _extract_profile_from_ddl(
             )
 
             idx_rows = conn.execute(f"PRAGMA main.index_list({tbl})").fetchall()
-            unique_sets: set[tuple[str, ...]] = set()
+            unique_specs: set[tuple[int, tuple[tuple[str, int, str], ...]]] = set()
             for idx_row in idx_rows:
                 idx_name = str(idx_row["name"])
                 is_unique = int(idx_row["unique"])
@@ -906,22 +1002,24 @@ def _extract_profile_from_ddl(
                     for x in xinfo_rows
                     if int(x["key"]) == 1 and x["name"] is not None and int(x["cid"]) >= 0
                 )
-                if is_unique == 1 and is_partial == 0 and key_parts:
-                    unique_sets.add(tuple(part[0] for part in key_parts))
+                if is_unique == 1:
+                    unique_specs.add((is_partial, key_parts))
                 if idx_name in explicit_idx_meta:
-                    explicit_indexes[idx_name] = (tbl, is_unique, is_partial, key_parts)
+                    exp_tbl, norm_idx_ddl = explicit_idx_meta[idx_name]
+                    explicit_indexes[idx_name] = (exp_tbl, is_unique, is_partial, key_parts, norm_idx_ddl)
 
             tables[tbl] = _CanonicalTableSpec(
                 columns=cols,
                 foreign_keys=fks,
-                unique_index_col_sets=frozenset(unique_sets),
+                unique_index_specs=frozenset(unique_specs),
+                normalized_ddl=_normalize_sql_ddl_preserving_literals(table_sqls[tbl]),
             )
 
         digest_batches_ddl: Optional[str] = None
         if require_digest_batches_checks:
             if "digest_batches" not in table_sqls:
                 raise RuntimeError("Canonical Application v7 schema missing digest_batches.")
-            digest_batches_ddl = _normalize_sql_ddl(table_sqls["digest_batches"])
+            digest_batches_ddl = tables["digest_batches"].normalized_ddl
 
         return _CanonicalSchemaProfile(
             version=version,
@@ -982,10 +1080,10 @@ def get_canonical_application_v7_profile() -> _CanonicalSchemaProfile:
     batch_col = next((c for c in db_spec.columns if c[1] == "batch_id"), None)
     if batch_col is None or batch_col[3] != 1 or batch_col[5] != 1:
         raise RuntimeError("digest_batches.batch_id must be NOT NULL PRIMARY KEY.")
-    if ("window_id",) not in db_spec.unique_index_col_sets:
+    if not any(spec[0] == 0 and tuple(p[0] for p in spec[1]) == ("window_id",) for spec in db_spec.unique_index_specs):
         raise RuntimeError("digest_batches.window_id must enforce non-partial UNIQUE index.")
     ea_spec = profile.tables["editorial_assessments"]
-    if ("notification_id",) not in ea_spec.unique_index_col_sets:
+    if not any(spec[0] == 0 and tuple(p[0] for p in spec[1]) == ("notification_id",) for spec in ea_spec.unique_index_specs):
         raise RuntimeError("editorial_assessments.notification_id must enforce unique index linkage.")
     return profile
 
@@ -993,13 +1091,13 @@ def get_canonical_application_v7_profile() -> _CanonicalSchemaProfile:
 def _validate_profile_against_canonical(
     canonical: _CanonicalSchemaProfile,
     table_sqls: dict[str, str],
-    explicit_idx_sql_tables: dict[str, str],
+    explicit_idx_sqls: dict[str, tuple[str, str]],
     table_xinfo_map: dict[str, list[dict[str, Any]]],
     index_list_map: dict[str, list[dict[str, Any]]],
     index_xinfo_map: dict[str, list[dict[str, Any]]],
     fk_list_map: dict[str, list[dict[str, Any]]],
 ) -> tuple[bool, int, int, list[str]]:
-    """Compare observed schema metadata against an exact canonical profile."""
+    """Compare observed schema metadata strictly against canonical structure and literal-preserving DDL."""
     reasons: list[str] = []
     observed_tables = set(table_sqls.keys())
     expected_tables = set(canonical.tables.keys())
@@ -1012,7 +1110,7 @@ def _validate_profile_against_canonical(
         reasons.append(f"Unexpected tables present: {', '.join(extra_tables)}")
 
     total_cols = 0
-    observed_explicit_indexes: dict[str, tuple[str, int, int, tuple[tuple[str, int, str], ...]]] = {}
+    observed_explicit_indexes: dict[str, tuple[str, int, int, tuple[tuple[str, int, str], ...], str]] = {}
 
     for tbl in sorted(observed_tables):
         raw_cols = table_xinfo_map.get(tbl)
@@ -1029,28 +1127,35 @@ def _validate_profile_against_canonical(
             if norm_cols != exp_spec.columns:
                 reasons.append(f"Column definition mismatch on {tbl}")
 
-            raw_fks = fk_list_map.get(tbl, [])
-            obs_fks = tuple(
-                sorted(
-                    (
-                        str(r["table"]),
-                        str(r["from"]),
-                        str(r["to"]),
-                        str(r["on_update"]),
-                        str(r["on_delete"]),
-                        str(r["match"]),
+            obs_norm_ddl = _normalize_sql_ddl_preserving_literals(table_sqls[tbl])
+            if obs_norm_ddl != exp_spec.normalized_ddl:
+                reasons.append(f"Table DDL/constraint mismatch on {tbl}")
+
+            if tbl not in fk_list_map:
+                reasons.append(f"Missing PRAGMA foreign_key_list metadata for {tbl}")
+            else:
+                raw_fks = fk_list_map[tbl]
+                obs_fks = tuple(
+                    sorted(
+                        (
+                            str(r["table"]),
+                            str(r["from"]),
+                            str(r["to"]),
+                            str(r["on_update"]),
+                            str(r["on_delete"]),
+                            str(r["match"]),
+                        )
+                        for r in raw_fks
                     )
-                    for r in raw_fks
                 )
-            )
-            if obs_fks != exp_spec.foreign_keys:
-                reasons.append(f"Foreign key mismatch on {tbl}")
+                if obs_fks != exp_spec.foreign_keys:
+                    reasons.append(f"Foreign key mismatch on {tbl}")
 
             raw_idxs = index_list_map.get(tbl)
             if raw_idxs is None:
                 reasons.append(f"Missing PRAGMA index_list metadata for {tbl}")
                 continue
-            obs_unique_sets: set[tuple[str, ...]] = set()
+            obs_unique_specs: list[tuple[int, tuple[tuple[str, int, str], ...]]] = []
             for idx_row in raw_idxs:
                 idx_name = str(idx_row["name"])
                 is_unique = int(idx_row["unique"])
@@ -1065,13 +1170,20 @@ def _validate_profile_against_canonical(
                     for x in xrows_sorted
                     if int(x["key"]) == 1 and x["name"] is not None and int(x["cid"]) >= 0
                 )
-                if is_unique == 1 and is_partial == 0 and key_parts:
-                    obs_unique_sets.add(tuple(part[0] for part in key_parts))
-                if idx_name in explicit_idx_sql_tables:
-                    observed_explicit_indexes[idx_name] = (tbl, is_unique, is_partial, key_parts)
+                if is_unique == 1:
+                    obs_unique_specs.append((is_partial, key_parts))
+                if idx_name in explicit_idx_sqls:
+                    raw_idx_tbl, raw_idx_sql = explicit_idx_sqls[idx_name]
+                    observed_explicit_indexes[idx_name] = (
+                        raw_idx_tbl,
+                        is_unique,
+                        is_partial,
+                        key_parts,
+                        _normalize_sql_ddl_preserving_literals(raw_idx_sql),
+                    )
 
-            if not exp_spec.unique_index_col_sets.issubset(obs_unique_sets):
-                reasons.append(f"Missing required UNIQUE index constraint on {tbl}")
+            if len(obs_unique_specs) != len(set(obs_unique_specs)) or frozenset(obs_unique_specs) != exp_spec.unique_index_specs:
+                reasons.append(f"UNIQUE index semantics mismatch on {tbl}")
 
     missing_idxs = sorted(set(canonical.explicit_indexes.keys()) - set(observed_explicit_indexes.keys()))
     extra_idxs = sorted(set(observed_explicit_indexes.keys()) - set(canonical.explicit_indexes.keys()))
@@ -1082,13 +1194,9 @@ def _validate_profile_against_canonical(
 
     for idx_name, exp_idx_spec in canonical.explicit_indexes.items():
         if idx_name in observed_explicit_indexes and observed_explicit_indexes[idx_name] != exp_idx_spec:
-            reasons.append(f"Index definition mismatch on {idx_name}")
+            reasons.append(f"Index definition/collation mismatch on {idx_name}")
 
-    if canonical.normalized_digest_batches_ddl is not None and "digest_batches" in table_sqls:
-        if _normalize_sql_ddl(table_sqls["digest_batches"]) != canonical.normalized_digest_batches_ddl:
-            reasons.append("digest_batches DDL/CHECK constraint mismatch")
-
-    return (len(reasons) == 0, total_cols, len(explicit_idx_sql_tables), reasons)
+    return (len(reasons) == 0, total_cols, len(explicit_idx_sqls), reasons)
 
 
 def classify_observed_schema(
@@ -1106,7 +1214,7 @@ def classify_observed_schema(
     v7_profile = get_canonical_application_v7_profile()
 
     table_sqls: dict[str, str] = {}
-    explicit_idx_sql_tables: dict[str, str] = {}
+    explicit_idx_sqls: dict[str, tuple[str, str]] = {}
     unexpected_objects: list[str] = []
 
     for row in master_rows:
@@ -1119,7 +1227,7 @@ def classify_observed_schema(
             table_sqls[obj_name] = str(row.get("sql") or "")
         elif obj_type == "index":
             if row.get("sql") is not None:
-                explicit_idx_sql_tables[obj_name] = tbl_name
+                explicit_idx_sqls[obj_name] = (tbl_name, str(row.get("sql") or ""))
         else:
             unexpected_objects.append(f"{obj_type}:{obj_name}")
 
@@ -1144,7 +1252,7 @@ def classify_observed_schema(
             migration_versions=(),
             tables_count=len(table_sqls),
             columns_count=total_cols_observed,
-            explicit_indexes_count=len(explicit_idx_sql_tables),
+            explicit_indexes_count=len(explicit_idx_sqls),
             reasons=(f"Unexpected database objects detected: {', '.join(sorted(unexpected_objects))}",),
             has_forbidden_staging_journal=has_forbidden_journal,
         )
@@ -1156,12 +1264,12 @@ def classify_observed_schema(
             migration_versions=(),
             tables_count=len(table_sqls),
             columns_count=total_cols_observed,
-            explicit_indexes_count=len(explicit_idx_sql_tables),
+            explicit_indexes_count=len(explicit_idx_sqls),
             reasons=("Historical staging_run_journal table detected; incompatible with application v6/v7 profiles.",),
             has_forbidden_staging_journal=True,
         )
 
-    if not table_sqls and not explicit_idx_sql_tables:
+    if not table_sqls and not explicit_idx_sqls:
         return SchemaInspectionResult(
             state=SchemaProfileState.EMPTY_UNINITIALIZED,
             observed_schema_version=None,
@@ -1179,7 +1287,7 @@ def classify_observed_schema(
             migration_versions=(),
             tables_count=len(table_sqls),
             columns_count=total_cols_observed,
-            explicit_indexes_count=len(explicit_idx_sql_tables),
+            explicit_indexes_count=len(explicit_idx_sqls),
             reasons=("Database contains tables without schema_migrations table.",),
         )
 
@@ -1191,7 +1299,7 @@ def classify_observed_schema(
             migration_versions=(),
             tables_count=len(table_sqls),
             columns_count=total_cols_observed,
-            explicit_indexes_count=len(explicit_idx_sql_tables),
+            explicit_indexes_count=len(explicit_idx_sqls),
             reasons=("schema_migrations contains no recorded versions.",),
         )
 
@@ -1212,7 +1320,7 @@ def classify_observed_schema(
                 migration_versions=(),
                 tables_count=len(table_sqls),
                 columns_count=total_cols_observed,
-                explicit_indexes_count=len(explicit_idx_sql_tables),
+                explicit_indexes_count=len(explicit_idx_sqls),
                 reasons=("Malformed schema_migrations row detected.",),
             )
         parsed_versions.append(ver)
@@ -1225,18 +1333,21 @@ def classify_observed_schema(
             migration_versions=versions_tuple,
             tables_count=len(table_sqls),
             columns_count=total_cols_observed,
-            explicit_indexes_count=len(explicit_idx_sql_tables),
+            explicit_indexes_count=len(explicit_idx_sqls),
             reasons=(f"Invalid schema_migrations version sequence: {versions_tuple}",),
         )
 
     observed_ver = max(parsed_versions)
+    lower_tables = {t.lower() for t in table_sqls}
+    lower_indexes = {idx.lower() for idx in explicit_idx_sqls}
+    xinfo_by_lower_tbl = {t.lower(): rows for t, rows in table_xinfo_map.items()}
     has_v7_markers = (
-        any(t in table_sqls for t in APPLICATION_V7_ONLY_TABLES)
+        any(t.lower() in lower_tables for t in APPLICATION_V7_ONLY_TABLES)
         or any(
-            any(str(c.get("name") or "") in cols for c in table_xinfo_map.get(tbl, []))
+            any(str(c.get("name") or "").lower() in {cc.lower() for cc in cols} for c in xinfo_by_lower_tbl.get(tbl.lower(), []))
             for tbl, cols in APPLICATION_V7_ONLY_COLUMNS.items()
         )
-        or any(idx in explicit_idx_sql_tables for idx in APPLICATION_V7_ONLY_INDEXES)
+        or any(idx.lower() in lower_indexes for idx in APPLICATION_V7_ONLY_INDEXES)
     )
 
     if observed_ver < HISTORICAL_SCHEMA_V6_VERSION or observed_ver > APPLICATION_SCHEMA_V7_VERSION:
@@ -1246,7 +1357,7 @@ def classify_observed_schema(
             migration_versions=versions_tuple,
             tables_count=len(table_sqls),
             columns_count=total_cols_observed,
-            explicit_indexes_count=len(explicit_idx_sql_tables),
+            explicit_indexes_count=len(explicit_idx_sqls),
             reasons=(f"Unsupported schema_migrations version {observed_ver} (expected 6 or 7).",),
         )
 
@@ -1258,7 +1369,7 @@ def classify_observed_schema(
                 migration_versions=versions_tuple,
                 tables_count=len(table_sqls),
                 columns_count=total_cols_observed,
-                explicit_indexes_count=len(explicit_idx_sql_tables),
+                explicit_indexes_count=len(explicit_idx_sqls),
                 reasons=("Database reports schema version 6 but contains Application v7 objects.",),
             )
         if tuple(parsed_versions) not in v6_profile.canonical_histories:
@@ -1268,13 +1379,13 @@ def classify_observed_schema(
                 migration_versions=versions_tuple,
                 tables_count=len(table_sqls),
                 columns_count=total_cols_observed,
-                explicit_indexes_count=len(explicit_idx_sql_tables),
+                explicit_indexes_count=len(explicit_idx_sqls),
                 reasons=(f"Non-canonical Schema v6 migration history: {tuple(parsed_versions)}",),
             )
         ok, cols_cnt, idxs_cnt, reasons = _validate_profile_against_canonical(
             v6_profile,
             table_sqls,
-            explicit_idx_sql_tables,
+            explicit_idx_sqls,
             table_xinfo_map,
             index_list_map,
             index_xinfo_map,
@@ -1298,14 +1409,14 @@ def classify_observed_schema(
             migration_versions=versions_tuple,
             tables_count=len(table_sqls),
             columns_count=total_cols_observed,
-            explicit_indexes_count=len(explicit_idx_sql_tables),
+            explicit_indexes_count=len(explicit_idx_sqls),
             reasons=(f"Non-canonical Application v7 migration history: {tuple(parsed_versions)}",),
         )
 
     ok, cols_cnt, idxs_cnt, reasons = _validate_profile_against_canonical(
         v7_profile,
         table_sqls,
-        explicit_idx_sql_tables,
+        explicit_idx_sqls,
         table_xinfo_map,
         index_list_map,
         index_xinfo_map,
@@ -1346,7 +1457,7 @@ def verify_application_v7_structure(
     """Validate structural Application Schema v7 contract prior to recording the final version marker."""
     v7_profile = get_canonical_application_v7_profile()
     table_sqls: dict[str, str] = {}
-    explicit_idx_sql_tables: dict[str, str] = {}
+    explicit_idx_sqls: dict[str, tuple[str, str]] = {}
     unexpected_objects: list[str] = []
 
     for row in master_rows:
@@ -1359,7 +1470,7 @@ def verify_application_v7_structure(
             table_sqls[obj_name] = str(row.get("sql") or "")
         elif obj_type == "index":
             if row.get("sql") is not None:
-                explicit_idx_sql_tables[obj_name] = tbl_name
+                explicit_idx_sqls[obj_name] = (tbl_name, str(row.get("sql") or ""))
         else:
             unexpected_objects.append(f"{obj_type}:{obj_name}")
 
@@ -1368,18 +1479,18 @@ def verify_application_v7_structure(
         tname = str(trow.get("name") or "")
         if ttype == "trigger" or tname.lower() in {n.lower() for n in v7_profile.tables} or tname.lower() in {
             n.lower() for n in v7_profile.explicit_indexes
-        }:
+        } or tname.lower() == FORBIDDEN_STAGING_JOURNAL_TABLE:
             unexpected_objects.append(f"temp.{ttype}:{tname}")
 
     if unexpected_objects:
-        return (False, len(table_sqls), 0, len(explicit_idx_sql_tables), [f"Unexpected objects: {', '.join(unexpected_objects)}"])
+        return (False, len(table_sqls), 0, len(explicit_idx_sqls), [f"Unexpected objects: {', '.join(unexpected_objects)}"])
     if FORBIDDEN_STAGING_JOURNAL_TABLE in {k.lower() for k in table_sqls}:
-        return (False, len(table_sqls), 0, len(explicit_idx_sql_tables), ["Forbidden staging_run_journal present"])
+        return (False, len(table_sqls), 0, len(explicit_idx_sqls), ["Forbidden staging_run_journal present"])
 
     ok, cols_cnt, idxs_cnt, reasons = _validate_profile_against_canonical(
         v7_profile,
         table_sqls,
-        explicit_idx_sql_tables,
+        explicit_idx_sqls,
         table_xinfo_map,
         index_list_map,
         index_xinfo_map,
@@ -1388,22 +1499,88 @@ def verify_application_v7_structure(
     return (ok, len(table_sqls), cols_cnt, idxs_cnt, reasons)
 
 
-def _decode_json_object(raw: Any, *, field_name: str) -> dict[str, Any]:
-    """Parse a JSON string or dict into a dict fail-closed (no None/bool/list coercion)."""
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    """Reject non-standard JSON constants such as NaN, Infinity, and -Infinity."""
+    raise SchemaPayloadValidationError(f"Non-standard JSON numeric constant '{token}' is prohibited.")
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Decode JSON object pairs while rejecting duplicate keys at any nesting level."""
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise SchemaPayloadValidationError(f"Duplicate JSON key detected: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _assert_no_nonfinite_floats(value: Any, *, field_name: str) -> None:
+    """Recursively reject NaN/Infinity floats inside already-decoded dicts or lists."""
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise SchemaPayloadValidationError(f"{field_name} contains non-finite float value.")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _assert_no_nonfinite_floats(v, field_name=f"{field_name}.{k}")
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _assert_no_nonfinite_floats(item, field_name=f"{field_name}[{idx}]")
+
+
+def _decode_json_strict(raw: Any, *, field_name: str) -> Any:
+    """Strictly parse JSON rejecting duplicate keys, NaN/Infinity constants, and non-finite floats."""
     if isinstance(raw, str):
         if not raw.strip():
             raise SchemaPayloadValidationError(f"{field_name} cannot be blank.")
         try:
-            parsed = json.loads(raw)
+            parsed = json.loads(
+                raw,
+                object_pairs_hook=_reject_duplicate_json_keys,
+                parse_constant=_reject_nonfinite_json_constant,
+            )
+        except SchemaPayloadValidationError:
+            raise
         except Exception as exc:
             raise SchemaPayloadValidationError(f"{field_name} contains invalid JSON.") from exc
-    elif isinstance(raw, dict):
-        parsed = raw
     else:
+        parsed = raw
+    _assert_no_nonfinite_floats(parsed, field_name=field_name)
+    return parsed
+
+
+def _decode_json_object(raw: Any, *, field_name: str) -> dict[str, Any]:
+    """Parse a JSON string or dict into a dict fail-closed (no None/bool/list coercion)."""
+    if not isinstance(raw, (str, dict)):
         raise SchemaPayloadValidationError(f"{field_name} must be a JSON object or dict.")
+    parsed = _decode_json_strict(raw, field_name=field_name)
     if not isinstance(parsed, dict):
         raise SchemaPayloadValidationError(f"{field_name} must decode to a JSON object.")
     return parsed
+
+
+def _validate_http_url(value: Any, *, field_name: str) -> str:
+    """Require a valid http/https URL with non-empty host."""
+    if not isinstance(value, str) or not value.strip():
+        raise SchemaPayloadValidationError(f"{field_name} must be a nonblank HTTP(S) URL.")
+    parsed = urlparse(value.strip())
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise SchemaPayloadValidationError(f"{field_name} is not a valid HTTP(S) URL: {value!r}")
+    return value.strip()
+
+
+def _validate_aware_iso_timestamp(value: Any, *, field_name: str) -> str:
+    """Require a valid ISO-8601 timestamp carrying explicit timezone offset."""
+    if not isinstance(value, str) or not value.strip():
+        raise SchemaPayloadValidationError(f"{field_name} must be a nonblank ISO-8601 timestamp.")
+    cleaned = value.strip()
+    iso_candidate = f"{cleaned[:-1]}+00:00" if cleaned.endswith("Z") else cleaned
+    try:
+        dt = datetime.fromisoformat(iso_candidate)
+    except ValueError as exc:
+        raise SchemaPayloadValidationError(f"{field_name} is not a valid ISO-8601 timestamp: {value!r}") from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise SchemaPayloadValidationError(f"{field_name} must include explicit timezone offset: {value!r}")
+    return cleaned
 
 
 def _require_nonblank_str_list(val: Any, *, field_name: str, allow_empty: bool = False) -> list[str]:
@@ -1447,15 +1624,7 @@ def validate_fixed_slot_window_id(value: Any) -> str:
 
 def validate_digest_batch_member_ids(raw: Any) -> list[str]:
     """Validate digest_batches.member_notification_ids_json as non-empty unique nonblank IDs."""
-    if isinstance(raw, str):
-        if not raw.strip():
-            raise SchemaPayloadValidationError("member_notification_ids_json cannot be blank.")
-        try:
-            parsed = json.loads(raw)
-        except Exception as exc:
-            raise SchemaPayloadValidationError("member_notification_ids_json is invalid JSON.") from exc
-    else:
-        parsed = raw
+    parsed = _decode_json_strict(raw, field_name="member_notification_ids_json")
     ids = _require_nonblank_str_list(parsed, field_name="member_notification_ids", allow_empty=False)
     if len(set(ids)) != len(ids):
         raise SchemaPayloadValidationError("member_notification_ids cannot contain duplicates.")
@@ -1493,21 +1662,55 @@ _ASSESSMENT_SUPPORTING_ARTICLE_ALLOWED_KEYS = frozenset({
     "published_at",
     "snippet",
 })
-_ALLOWED_VERIFICATION_STATUSES = frozenset({
-    "OFFICIAL_OR_PRIMARY",
-    "MULTI_SOURCE_CONFIRMED",
-    "REPUTABLE_REPORTING",
-    "ATTRIBUTED_CLAIM",
-    "UNVERIFIED_RUMOR",
-    "SENSITIVE_PERSONAL_HEALTH",
-})
-_ALLOWED_DISPOSITIONS = frozenset({
-    "PUBLISHABLE",
-    "HOLD_VERIFICATION",
-    "SENSITIVE_REVIEW",
-    "RESERVE",
-    "IGNORE",
-})
+_ALLOWED_VERIFICATION_STATUSES = frozenset(item.value for item in VerificationStatus)
+_ALLOWED_DISPOSITIONS = frozenset(item.value for item in EditorialDisposition)
+_ALLOWED_MARKETS = frozenset(item.value for item in Market)
+
+
+def _validate_supporting_article_entry(
+    entry: Any,
+    *,
+    allowed_keys: frozenset[str],
+    allow_reliability_score: bool,
+    field_prefix: str,
+) -> None:
+    """Validate a single bounded supporting article evidence dictionary."""
+    if not isinstance(entry, dict):
+        raise SchemaPayloadValidationError(f"{field_prefix} must be a dict.")
+    extra = set(entry.keys()) - allowed_keys
+    if extra:
+        raise SchemaPayloadValidationError(f"Unexpected keys in {field_prefix}: {sorted(extra)}")
+    for req_k in ("id", "title", "source"):
+        if not isinstance(entry.get(req_k), str) or not str(entry.get(req_k)).strip():
+            raise SchemaPayloadValidationError(f"{field_prefix}.{req_k} must be nonblank str.")
+
+    _validate_http_url(entry.get("url"), field_name=f"{field_prefix}.url")
+    canonical_url = entry.get("canonical_url")
+    if canonical_url is not None:
+        _validate_http_url(canonical_url, field_name=f"{field_prefix}.canonical_url")
+
+    market = entry.get("market")
+    if not isinstance(market, str) or market not in _ALLOWED_MARKETS:
+        raise SchemaPayloadValidationError(
+            f"{field_prefix}.market must be one of {sorted(_ALLOWED_MARKETS)}; got {market!r}"
+        )
+
+    _validate_aware_iso_timestamp(entry.get("published_at"), field_name=f"{field_prefix}.published_at")
+
+    snippet = entry.get("snippet")
+    if snippet is not None and not isinstance(snippet, str):
+        raise SchemaPayloadValidationError(f"{field_prefix}.snippet must be str or None.")
+
+    if allow_reliability_score:
+        ev_rel = entry.get("reliability_score")
+        if ev_rel is not None and (
+            isinstance(ev_rel, bool)
+            or not isinstance(ev_rel, (int, float))
+            or not math.isfinite(float(ev_rel))
+        ):
+            raise SchemaPayloadValidationError(
+                f"{field_prefix}.reliability_score must be a finite number or None."
+            )
 
 
 def validate_editorial_assessment_payload(raw: Any) -> dict[str, Any]:
@@ -1526,7 +1729,9 @@ def validate_editorial_assessment_payload(raw: Any) -> dict[str, Any]:
         raise SchemaPayloadValidationError(f"Missing required keys in editorial payload: {sorted(missing_keys)}")
 
     _require_nonblank_str_list(obj["article_ids"], field_name="article_ids", allow_empty=False)
-    _require_nonblank_str_list(obj["source_urls"], field_name="source_urls", allow_empty=True)
+    source_urls = _require_nonblank_str_list(obj["source_urls"], field_name="source_urls", allow_empty=True)
+    for idx, src_url in enumerate(source_urls):
+        _validate_http_url(src_url, field_name=f"source_urls[{idx}]")
 
     verif = obj["verification_status"]
     if not isinstance(verif, str) or verif not in _ALLOWED_VERIFICATION_STATUSES:
@@ -1547,14 +1752,12 @@ def validate_editorial_assessment_payload(raw: Any) -> dict[str, Any]:
     if not isinstance(supporting, list):
         raise SchemaPayloadValidationError("supporting_articles must be a list.")
     for idx, entry in enumerate(supporting):
-        if not isinstance(entry, dict):
-            raise SchemaPayloadValidationError(f"supporting_articles[{idx}] must be a dict.")
-        extra = set(entry.keys()) - _ASSESSMENT_SUPPORTING_ARTICLE_ALLOWED_KEYS
-        if extra:
-            raise SchemaPayloadValidationError(f"Unexpected supporting_articles[{idx}] keys: {sorted(extra)}")
-        for req_k in ("id", "title", "url", "source", "market", "published_at"):
-            if not isinstance(entry.get(req_k), str) or not str(entry.get(req_k)).strip():
-                raise SchemaPayloadValidationError(f"supporting_articles[{idx}].{req_k} must be nonblank str.")
+        _validate_supporting_article_entry(
+            entry,
+            allowed_keys=_ASSESSMENT_SUPPORTING_ARTICLE_ALLOWED_KEYS,
+            allow_reliability_score=False,
+            field_prefix=f"supporting_articles[{idx}]",
+        )
     return obj
 
 
@@ -1585,7 +1788,11 @@ def validate_candidate_metadata_payload(raw: Any) -> dict[str, Any]:
         raise SchemaPayloadValidationError(f"Unexpected keys in candidate metadata: {sorted(unknown_keys)}")
 
     rel = obj.get("reliability_score")
-    if rel is not None and (isinstance(rel, bool) or not isinstance(rel, (int, float))):
+    if rel is not None and (
+        isinstance(rel, bool)
+        or not isinstance(rel, (int, float))
+        or not math.isfinite(float(rel))
+    ):
         raise SchemaPayloadValidationError("reliability_score must be a finite number or None.")
 
     if "priority_reasons" in obj:
@@ -1612,23 +1819,12 @@ def validate_candidate_metadata_payload(raw: Any) -> dict[str, Any]:
                 f"cluster_supporting_articles exceeds maximum bound {MAX_CANDIDATE_CLUSTER_EVIDENCE_ITEMS}."
             )
         for idx, item in enumerate(evidence):
-            if not isinstance(item, dict):
-                raise SchemaPayloadValidationError(f"cluster_supporting_articles[{idx}] must be a dict.")
-            extra = set(item.keys()) - _CANDIDATE_CLUSTER_EVIDENCE_ALLOWED_KEYS
-            if extra:
-                raise SchemaPayloadValidationError(
-                    f"Unexpected keys in cluster_supporting_articles[{idx}]: {sorted(extra)}"
-                )
-            for req_k in ("id", "title", "url", "source", "market", "published_at"):
-                if not isinstance(item.get(req_k), str) or not str(item.get(req_k)).strip():
-                    raise SchemaPayloadValidationError(
-                        f"cluster_supporting_articles[{idx}].{req_k} must be nonblank str."
-                    )
-            ev_rel = item.get("reliability_score")
-            if ev_rel is not None and (isinstance(ev_rel, bool) or not isinstance(ev_rel, (int, float))):
-                raise SchemaPayloadValidationError(
-                    f"cluster_supporting_articles[{idx}].reliability_score must be numeric or None."
-                )
+            _validate_supporting_article_entry(
+                item,
+                allowed_keys=_CANDIDATE_CLUSTER_EVIDENCE_ALLOWED_KEYS,
+                allow_reliability_score=True,
+                field_prefix=f"cluster_supporting_articles[{idx}]",
+            )
     return obj
 
 
@@ -1646,7 +1842,17 @@ _SNAPSHOT_REQUIRED_KEYS = _SNAPSHOT_ALLOWED_KEYS
 def compute_digest_snapshot_sha256(snapshot_payload: dict[str, Any]) -> str:
     """Compute canonical SHA-256 hash of a digest batch snapshot excluding the snapshot_sha256 field."""
     hashable = {k: v for k, v in snapshot_payload.items() if k != "snapshot_sha256"}
-    encoded = json.dumps(hashable, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    _assert_no_nonfinite_floats(hashable, field_name="digest_batches.snapshot_json")
+    try:
+        encoded = json.dumps(
+            hashable,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except ValueError as exc:
+        raise SchemaPayloadValidationError("snapshot_json contains non-serializable or non-finite values.") from exc
     return hashlib.sha256(encoded).hexdigest()
 
 
