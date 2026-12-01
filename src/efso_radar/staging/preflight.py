@@ -19,7 +19,13 @@ from pydantic import BaseModel, Field
 from efso_radar.domain import DeliveryStatus
 from efso_radar.repositories.base import StateRepository
 from efso_radar.repositories.migration_ledger import mask_text_chat_ids
-from efso_radar.repositories.schema import CURRENT_SCHEMA_VERSION
+from efso_radar.repositories.schema import (
+    APPLICATION_V7_ONLY_COLUMNS,
+    APPLICATION_V7_ONLY_INDEXES,
+    APPLICATION_V7_ONLY_TABLES,
+    CURRENT_SCHEMA_VERSION,
+    FORBIDDEN_STAGING_JOURNAL_TABLE,
+)
 from efso_radar.repositories.sqlite import SqliteStateRepository
 import httpx
 from efso_radar.repositories.turso import TursoReadOnlyStateRepository, TursoStateRepository
@@ -365,7 +371,7 @@ class CloudPreflightValidator:
             and len(report.missing_indexes) == 0
             and len(report.missing_constraints) == 0
             and len(report.integrity_issues) == 0
-            and report.schema_version >= CURRENT_SCHEMA_VERSION
+            and report.schema_version == CURRENT_SCHEMA_VERSION
             and report.is_non_mutating
         )
 
@@ -376,7 +382,7 @@ class CloudPreflightValidator:
             if not self._table_exists("schema_migrations"):
                 report.schema_version = 0
                 report.errors.append(
-                    f"Schema migrations table missing: expected schema version >={CURRENT_SCHEMA_VERSION}, found uninitialized database"
+                    f"Schema migrations table missing: expected schema version {CURRENT_SCHEMA_VERSION}, found uninitialized database"
                 )
                 return
             rows = execute_read_query(self.repo, "SELECT MAX(version) AS ver FROM schema_migrations")
@@ -384,7 +390,11 @@ class CloudPreflightValidator:
             report.schema_version = ver
             if ver < CURRENT_SCHEMA_VERSION:
                 report.errors.append(
-                    f"Schema version regression or outdated: found {ver}, expected >={CURRENT_SCHEMA_VERSION}"
+                    f"Schema version regression or outdated: found {ver}, expected {CURRENT_SCHEMA_VERSION}"
+                )
+            elif ver > CURRENT_SCHEMA_VERSION:
+                report.errors.append(
+                    f"Unapproved or future schema version for v6 preflight: found {ver}, expected exact version {CURRENT_SCHEMA_VERSION}"
                 )
         except Exception as exc:
             report.errors.append(f"Failed to retrieve schema version: {type(exc).__name__}")
@@ -398,6 +408,17 @@ class CloudPreflightValidator:
         existing_tables: dict[str, str] = {
             r["name"]: (r.get("sql") or "") for r in table_rows if r.get("name")
         }
+        existing_tables_lower = {name.lower() for name in existing_tables}
+
+        if FORBIDDEN_STAGING_JOURNAL_TABLE.lower() in existing_tables_lower:
+            report.errors.append(
+                f"Unexpected staging candidate table '{FORBIDDEN_STAGING_JOURNAL_TABLE}' found in Schema v6 preflight."
+            )
+        for v7_tbl in sorted(APPLICATION_V7_ONLY_TABLES):
+            if v7_tbl.lower() in existing_tables_lower:
+                report.errors.append(
+                    f"Unapproved Application v7 table '{v7_tbl}' found during Schema v6 preflight."
+                )
 
         # Check tables
         for table_name, expected_cols in SCHEMA_V6_TABLES.items():
@@ -414,6 +435,14 @@ class CloudPreflightValidator:
                 report.columns_checked += len(expected_cols)
                 if missing_for_table:
                     report.missing_columns[table_name] = missing_for_table
+
+                v7_cols_lower = {c.lower() for c in APPLICATION_V7_ONLY_COLUMNS.get(table_name, frozenset())}
+                actual_cols_lower = {c.lower() for c in actual_cols_map.keys()}
+                unexpected_v7_cols = sorted(actual_cols_lower & v7_cols_lower)
+                if unexpected_v7_cols:
+                    report.errors.append(
+                        f"Unapproved Application v7 columns on {table_name} during Schema v6 preflight: {', '.join(unexpected_v7_cols)}"
+                    )
 
                 # Check critical column types
                 expected_type_map = SCHEMA_V6_COLUMN_TYPES.get(table_name, {})
@@ -439,6 +468,13 @@ class CloudPreflightValidator:
             try:
                 idx_rows = execute_read_query(self.repo, f"PRAGMA index_list({table_name})")
                 actual_indexes = {r["name"] for r in idx_rows if r.get("name")}
+                actual_indexes_lower = {idx.lower() for idx in actual_indexes}
+                v7_idxs_lower = {idx.lower() for idx in APPLICATION_V7_ONLY_INDEXES}
+                unexpected_v7_idxs = sorted(actual_indexes_lower & v7_idxs_lower)
+                if unexpected_v7_idxs:
+                    report.errors.append(
+                        f"Unapproved Application v7 indexes on {table_name} during Schema v6 preflight: {', '.join(unexpected_v7_idxs)}"
+                    )
                 for expected_idx in expected_indexes:
                     report.indexes_checked += 1
                     if expected_idx not in actual_indexes:

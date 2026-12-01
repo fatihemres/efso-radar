@@ -385,6 +385,62 @@ class TestPhase5B3C2StagingPreflight(unittest.TestCase):
         self.assertLess(report.schema_version, CURRENT_SCHEMA_VERSION)
         self.assertTrue(any("version regression" in err.lower() for err in report.errors))
 
+    def test_06b_preflight_rejects_application_v7_without_mutation(self):
+        """Schema v6 staging preflight fails closed on Application Schema v7 without mutating fixture."""
+        v7_path = Path(self.tmp_dir.name) / "app_v7_preflight.db"
+        v7_repo = SqliteStateRepository.create_owned_synthetic_fixture(
+            v7_path,
+            target_schema_version=7,
+        )
+        self.addCleanup(v7_repo.close)
+
+        report = CloudPreflightValidator(v7_repo).validate()
+
+        self.assertFalse(report.success)
+        self.assertTrue(report.is_non_mutating)
+        self.assertEqual(report.schema_version, 7)
+        self.assertTrue(any("future schema version" in err.lower() for err in report.errors))
+        self.assertTrue(any("digest_batches" in err for err in report.errors))
+
+    def test_06c_preflight_rejects_falsely_labeled_v6_with_v7_or_journal_objects(self):
+        """Schema v6 staging preflight rejects version=6 labeled DB containing v7 objects or staging_run_journal."""
+        with self.sqlite_repo._connection() as conn:
+            conn.execute("ALTER TABLE notifications ADD COLUMN digest_batch_id TEXT")
+            conn.execute(
+                "CREATE INDEX idx_notifications_digest_batch_id ON notifications (digest_batch_id)"
+            )
+            conn.execute("CREATE TABLE staging_run_journal (run_id TEXT PRIMARY KEY)")
+
+        report = CloudPreflightValidator(self.sqlite_repo).validate()
+
+        self.assertFalse(report.success)
+        self.assertTrue(report.is_non_mutating)
+        self.assertEqual(report.schema_version, 6)
+        self.assertTrue(any("staging_run_journal" in err for err in report.errors))
+        self.assertTrue(any("digest_batch_id" in err for err in report.errors))
+        self.assertTrue(any("idx_notifications_digest_batch_id" in err for err in report.errors))
+
+    def test_06d_preflight_rejects_mixed_case_v7_and_journal_objects(self):
+        """Schema v6 staging preflight rejects mixed-case v7/journal object identifiers non-mutatingly."""
+        with self.sqlite_repo._connection() as conn:
+            conn.execute("ALTER TABLE notifications ADD COLUMN Digest_Batch_ID TEXT")
+            conn.execute(
+                "CREATE INDEX IDX_NOTIFICATIONS_DIGEST_BATCH_ID ON notifications (Digest_Batch_ID)"
+            )
+            conn.execute("CREATE TABLE Staging_Run_Journal (run_id TEXT PRIMARY KEY)")
+            conn.execute("CREATE TABLE DIGEST_BATCHES (batch_id TEXT PRIMARY KEY)")
+
+        report = CloudPreflightValidator(self.sqlite_repo).validate()
+
+        self.assertFalse(report.success)
+        self.assertTrue(report.is_non_mutating)
+        self.assertEqual(report.schema_version, 6)
+        joined = "\n".join(report.errors).lower()
+        self.assertIn("staging_run_journal", joined)
+        self.assertIn("digest_batches", joined)
+        self.assertIn("digest_batch_id", joined)
+        self.assertIn("idx_notifications_digest_batch_id", joined)
+
     def test_07_preflight_detects_corrupt_delivery_status(self):
         """Preflight flags data integrity issue if unexpected delivery status exists in outbox."""
         with self.sqlite_repo._connection() as conn:
