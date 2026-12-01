@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import tempfile
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Generator, Optional
+from typing import Any, Generator, Literal, Optional
 
 from efso_radar.domain import (
     AdminOperationalReport,
@@ -44,15 +46,104 @@ from efso_radar.domain import (
 )
 from efso_radar.repositories.base import StateRepository
 from efso_radar.repositories.schema import (
+    APPLICATION_SCHEMA_V7_VERSION,
+    APPLICATION_V7_ONLY_COLUMNS,
+    APPLICATION_V7_ONLY_INDEXES,
+    APPLICATION_V7_ONLY_TABLES,
     CURRENT_SCHEMA_VERSION,
+    FORBIDDEN_STAGING_JOURNAL_TABLE,
+    SchemaInspectionResult,
+    SchemaMigrationError,
+    SchemaProfileState,
+    classify_observed_schema,
     get_all_init_statements,
+    get_application_v7_init_statements,
     get_column_migrations,
+    get_v6_to_v7_column_migrations,
+    get_v6_to_v7_index_statements,
+    get_v6_to_v7_table_statements,
+    verify_application_v7_structure,
 )
 
 logger = logging.getLogger("efso-radar.repository.sqlite")
 
 # Module-private token for explicit synthetic test fixture ownership
 _FIXTURE_OWNERSHIP_TOKEN = object()
+
+
+@dataclass(frozen=True)
+class SyntheticFixtureOwnership:
+    """Opaque ownership token binding a synthetic SQLite fixture to its verified path and inode."""
+
+    db_path: Path
+    resolved_path: Path
+    dev_ino: tuple[int, int]
+    schema_version: int
+    _token: object
+
+
+def _reject_lexical_or_symlink_target_before_io(db_path: Path) -> Path:
+    """Validate synthetic fixture path lexically and for symlinks/aliases BEFORE any mkdir or I/O."""
+    raw_str = str(db_path or "").strip()
+    if not raw_str or raw_str == ":memory:":
+        raise DeliveryStateError("Synthetic test fixture requires a concrete temporary filesystem path.")
+
+    candidate = Path(db_path)
+    repo_root = Path(__file__).resolve().parent.parent.parent.parent
+    op_data_dir = (repo_root / "data").resolve()
+
+    # 1. Lexical checks BEFORE any resolve/stat/mkdir on target
+    lower_parts = [p.lower() for p in candidate.parts]
+    if "data" in lower_parts and (lower_parts[-1] == "radar.db" or "efso" in raw_str.lower()):
+        raise DeliveryStateError(
+            f"Synthetic test fixture path lexically targets restricted operational data path: '{candidate}'."
+        )
+    if not candidate.is_absolute():
+        # Check relative lexical normalization without resolving symlinks
+        lexical_abs = Path(os.path.normpath(os.path.join(os.getcwd(), raw_str)))
+        if lexical_abs == op_data_dir or str(lexical_abs).lower().startswith(str(op_data_dir).lower() + os.sep):
+            raise DeliveryStateError(
+                f"Synthetic test fixture cannot lexically target repository data directory: '{candidate}'."
+            )
+    else:
+        lexical_abs = Path(os.path.normpath(str(candidate)))
+        if lexical_abs == op_data_dir or str(lexical_abs).lower().startswith(str(op_data_dir).lower() + os.sep):
+            raise DeliveryStateError(
+                f"Synthetic test fixture cannot lexically target repository data directory: '{candidate}'."
+            )
+
+    # 2. Check target and all ancestors for symlinks / link aliases before touching target
+    for ancestor in (candidate, *candidate.parents):
+        if os.path.islink(str(ancestor)):
+            raise DeliveryStateError(
+                f"Synthetic test fixture path contains symlink/alias component '{ancestor}': '{candidate}'."
+            )
+
+    resolved = candidate.resolve(strict=False)
+    if resolved == op_data_dir or resolved.is_relative_to(op_data_dir):
+        raise DeliveryStateError(
+            f"Synthetic test fixture cannot reside within operational repository data directory: '{resolved}'."
+        )
+    if resolved.name.lower() == "radar.db" and resolved.parent.name.lower() == "data":
+        raise DeliveryStateError(
+            f"Synthetic test fixture cannot target operational database: '{resolved}'."
+        )
+
+    # 3. Verify resolved path is strictly inside OS temporary storage (and not equal to tempdir itself)
+    system_temp = Path(tempfile.gettempdir()).resolve()
+    if resolved == system_temp or not resolved.is_relative_to(system_temp):
+        raise DeliveryStateError(
+            f"Synthetic test fixture path '{resolved}' must reside strictly within temporary directory '{system_temp}'."
+        )
+
+    # 4. Verify parent chain uses real non-symlink directories (do not create directories first)
+    if (resolved.parent / "telegram_digest_delivery_ledger.json").exists() or (
+        resolved.parent / "experiment_budget_ledger.json"
+    ).exists():
+        raise DeliveryStateError(
+            f"Synthetic test fixture cannot reside adjacent to operational ledgers: '{resolved}'."
+        )
+    return resolved
 
 _CLAIMABLE_NOTIFICATION_STATUSES = (
     DeliveryStatus.PENDING.value,
@@ -64,62 +155,50 @@ _CLAIMABLE_NOTIFICATION_STATUSES = (
 class SqliteStateRepository(StateRepository):
     """SQLite-based persistent state storage."""
 
-    def __init__(self, db_path: Path, *, _internal_fixture_token: Optional[object] = None):
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        _internal_fixture_token: Optional[object] = None,
+        _init_target_version: Literal[6, 7] = 6,
+        _skip_init: bool = False,
+        _owned_resolved_path: Optional[Path] = None,
+        _owned_dev_ino: Optional[tuple[int, int]] = None,
+    ):
         self.db_path = Path(db_path)
         self._is_owned_synthetic_fixture = (_internal_fixture_token is _FIXTURE_OWNERSHIP_TOKEN)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
+        self._owned_resolved_path: Optional[Path] = _owned_resolved_path if self._is_owned_synthetic_fixture else None
+        self._owned_dev_ino: Optional[tuple[int, int]] = _owned_dev_ino if self._is_owned_synthetic_fixture else None
+        if not _skip_init:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            if _init_target_version == APPLICATION_SCHEMA_V7_VERSION:
+                if not self._is_owned_synthetic_fixture:
+                    raise DeliveryStateError(
+                        "Application Schema v7 initialization is restricted to owned synthetic fixtures."
+                    )
+                self._init_application_v7_db()
+            else:
+                self._init_db()
 
     @classmethod
-    def create_owned_synthetic_fixture(cls, db_path: Path) -> SqliteStateRepository:
+    def create_owned_synthetic_fixture(
+        cls,
+        db_path: Path,
+        *,
+        target_schema_version: Literal[6, 7] = 6,
+    ) -> SqliteStateRepository:
         """Create an explicitly owned synthetic SQLite test fixture in isolated temporary storage.
 
-        Public reconciliation fails closed by default on all standard repository instances.
-        Synthetic reconciliation testing is restricted exclusively to instances created via this factory.
-
-        Guarantees:
-        - Rejects any database path outside designated OS temporary storage.
-        - Rejects operational paths, repository data directories, and paths adjacent to operational ledgers.
-        - Rejects symlinks.
-        - Rejects pre-existing non-empty database files (cannot adopt arbitrary existing databases).
-        - Stamps the repository with the module-private ownership token.
+        Public reconciliation and Application Schema v7 operations fail closed on standard instances
+        and are restricted exclusively to owned synthetic instances created or reopened through this contract.
         """
+        if target_schema_version not in (6, 7):
+            raise SchemaMigrationError(
+                f"Unsupported synthetic fixture target_schema_version: {target_schema_version!r}."
+            )
+
         path = Path(db_path)
-        if path.is_symlink():
-            raise DeliveryStateError(f"Synthetic test fixture cannot be a symlink: '{path}'.")
-
-        resolved = path.resolve()
-
-        # Reject operational data directories
-        repo_root = Path(__file__).resolve().parent.parent.parent
-        op_data_dir = (repo_root / "data").resolve()
-        if resolved == op_data_dir or resolved.is_relative_to(op_data_dir):
-            raise DeliveryStateError(
-                f"Synthetic test fixture cannot reside within operational repository data directory: '{resolved}'."
-            )
-
-        # Reject directories containing operational ledgers
-        if (resolved.parent / "telegram_digest_delivery_ledger.json").exists() or (resolved.parent / "experiment_budget_ledger.json").exists():
-            raise DeliveryStateError(
-                f"Synthetic test fixture cannot reside adjacent to operational ledgers: '{resolved}'."
-            )
-
-        if resolved.name == "radar.db" and resolved.parent.name == "data":
-            raise DeliveryStateError(
-                f"Synthetic test fixture cannot target operational database: '{resolved}'."
-            )
-
-        # Enforce that fixture path resides strictly within system temporary directory
-        try:
-            system_temp = Path(tempfile.gettempdir()).resolve()
-            if not resolved.is_relative_to(system_temp):
-                raise DeliveryStateError(
-                    f"Synthetic test fixture path '{resolved}' must reside strictly within temporary directory '{system_temp}'."
-                )
-        except Exception as exc:
-            if isinstance(exc, DeliveryStateError):
-                raise
-            raise DeliveryStateError(f"Invalid synthetic fixture path '{path}': {exc}") from exc
+        resolved = _reject_lexical_or_symlink_target_before_io(path)
 
         # Never allow an arbitrary pre-existing SQLite database to be adopted as a synthetic fixture
         if resolved.exists() and resolved.stat().st_size > 0:
@@ -128,7 +207,77 @@ class SqliteStateRepository(StateRepository):
                 "as synthetic fixture. Synthetic fixtures must be created fresh."
             )
 
-        return cls(resolved, _internal_fixture_token=_FIXTURE_OWNERSHIP_TOKEN)
+        repo = cls(
+            resolved,
+            _internal_fixture_token=_FIXTURE_OWNERSHIP_TOKEN,
+            _init_target_version=target_schema_version,
+        )
+        st = os.stat(resolved)
+        repo._owned_resolved_path = resolved
+        repo._owned_dev_ino = (st.st_dev, st.st_ino)
+        return repo
+
+    def get_synthetic_fixture_ownership(self) -> SyntheticFixtureOwnership:
+        """Return verified ownership metadata allowing safe read-validated reopening of an owned v7 fixture."""
+        self._assert_owned_synthetic_fixture()
+        assert self._owned_resolved_path is not None and self._owned_dev_ino is not None
+        return SyntheticFixtureOwnership(
+            db_path=self.db_path,
+            resolved_path=self._owned_resolved_path,
+            dev_ino=self._owned_dev_ino,
+            schema_version=self.get_schema_version(),
+            _token=_FIXTURE_OWNERSHIP_TOKEN,
+        )
+
+    @classmethod
+    def reopen_owned_synthetic_v7_fixture(cls, ownership: SyntheticFixtureOwnership) -> SqliteStateRepository:
+        """Reopen an explicitly owned Application v7 fixture idempotently with zero DDL/DML writes."""
+        if not isinstance(ownership, SyntheticFixtureOwnership) or ownership._token is not _FIXTURE_OWNERSHIP_TOKEN:
+            raise DeliveryStateError("Cannot reopen fixture without verified synthetic ownership token.")
+
+        resolved = _reject_lexical_or_symlink_target_before_io(ownership.db_path)
+        if resolved != ownership.resolved_path:
+            raise DeliveryStateError("Synthetic fixture path identity mismatch on reopen.")
+        if not resolved.exists() or not resolved.is_file():
+            raise DeliveryStateError(f"Owned synthetic fixture does not exist on reopen: '{resolved}'.")
+        st = os.stat(resolved)
+        if (st.st_dev, st.st_ino) != ownership.dev_ino:
+            raise DeliveryStateError("Synthetic fixture file identity (dev/inode) changed on reopen.")
+
+        uri = f"file:{resolved.as_posix()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=15.0)) as ro_conn:
+            ro_conn.row_factory = sqlite3.Row
+            ro_conn.execute("PRAGMA query_only = ON;")
+            inspection = cls._inspect_conn_schema(ro_conn)
+        if inspection.state != SchemaProfileState.EXACT_APPLICATION_V7:
+            raise SchemaMigrationError(
+                "Owned synthetic v7 fixture failed strict read-only verification on reopen: "
+                f"state={inspection.state.value}; reasons={'; '.join(inspection.reasons)}"
+            )
+
+        return cls(
+            resolved,
+            _internal_fixture_token=_FIXTURE_OWNERSHIP_TOKEN,
+            _skip_init=True,
+            _owned_resolved_path=resolved,
+            _owned_dev_ino=ownership.dev_ino,
+        )
+
+    def _assert_owned_synthetic_fixture(self) -> Path:
+        """Verify instance owns a non-symlink temp fixture with unchanged file identity."""
+        if not getattr(self, "_is_owned_synthetic_fixture", False) or self._owned_resolved_path is None:
+            raise DeliveryStateError(
+                "Operation restricted to explicitly owned synthetic fixtures created via create_owned_synthetic_fixture()."
+            )
+        resolved = _reject_lexical_or_symlink_target_before_io(self.db_path)
+        if resolved != self._owned_resolved_path:
+            raise DeliveryStateError("Synthetic fixture path identity mismatch.")
+        if not resolved.exists():
+            raise DeliveryStateError(f"Owned synthetic fixture file missing: '{resolved}'.")
+        st = os.stat(resolved)
+        if self._owned_dev_ino is None or (st.st_dev, st.st_ino) != self._owned_dev_ino:
+            raise DeliveryStateError("Synthetic fixture file identity changed (cannot adopt replaced file).")
+        return resolved
 
     def close(self) -> None:
         """Close repository-owned resources.
@@ -166,32 +315,312 @@ class SqliteStateRepository(StateRepository):
                 conn.rollback()
                 raise
 
+    @staticmethod
+    def _collect_conn_metadata(conn: sqlite3.Connection) -> tuple[
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        dict[str, list[dict[str, Any]]],
+        dict[str, list[dict[str, Any]]],
+        dict[str, list[dict[str, Any]]],
+        dict[str, list[dict[str, Any]]],
+        Optional[list[dict[str, Any]]],
+    ]:
+        master_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT type, name, tbl_name, sql FROM main.sqlite_master ORDER BY type, name, tbl_name"
+            ).fetchall()
+        ]
+        temp_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT type, name, tbl_name, sql FROM temp.sqlite_master ORDER BY type, name, tbl_name"
+            ).fetchall()
+        ]
+        table_xinfo_map: dict[str, list[dict[str, Any]]] = {}
+        index_list_map: dict[str, list[dict[str, Any]]] = {}
+        index_xinfo_map: dict[str, list[dict[str, Any]]] = {}
+        fk_list_map: dict[str, list[dict[str, Any]]] = {}
+
+        table_names = [
+            str(r["name"])
+            for r in master_rows
+            if str(r.get("type") or "").lower() == "table" and not str(r.get("name") or "").startswith("sqlite_")
+        ]
+        for tbl in table_names:
+            table_xinfo_map[tbl] = [dict(r) for r in conn.execute(f"PRAGMA main.table_xinfo({tbl})").fetchall()]
+            idx_rows = [dict(r) for r in conn.execute(f"PRAGMA main.index_list({tbl})").fetchall()]
+            index_list_map[tbl] = idx_rows
+            fk_list_map[tbl] = [dict(r) for r in conn.execute(f"PRAGMA main.foreign_key_list({tbl})").fetchall()]
+            for idx_row in idx_rows:
+                idx_name = str(idx_row["name"])
+                index_xinfo_map[idx_name] = [
+                    dict(r) for r in conn.execute(f"PRAGMA main.index_xinfo({idx_name})").fetchall()
+                ]
+
+        migration_rows: Optional[list[dict[str, Any]]] = None
+        if "schema_migrations" in table_names:
+            migration_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT version, applied_at, description FROM main.schema_migrations ORDER BY version ASC"
+                ).fetchall()
+            ]
+        return (
+            master_rows,
+            temp_rows,
+            table_xinfo_map,
+            index_list_map,
+            index_xinfo_map,
+            fk_list_map,
+            migration_rows,
+        )
+
+    @classmethod
+    def _inspect_conn_schema(cls, conn: sqlite3.Connection) -> SchemaInspectionResult:
+        """Inspect and classify schema inside an open SQLite connection without mutating anything."""
+        (
+            master_rows,
+            temp_rows,
+            table_xinfo_map,
+            index_list_map,
+            index_xinfo_map,
+            fk_list_map,
+            migration_rows,
+        ) = cls._collect_conn_metadata(conn)
+        return classify_observed_schema(
+            master_rows=master_rows,
+            table_xinfo_map=table_xinfo_map,
+            index_list_map=index_list_map,
+            index_xinfo_map=index_xinfo_map,
+            fk_list_map=fk_list_map,
+            migration_rows=migration_rows,
+            temp_master_rows=temp_rows,
+        )
+
+    @classmethod
+    def _verify_v7_structure_before_marker(cls, conn: sqlite3.Connection) -> None:
+        """Step 5: Verify exact 16/151/20 structural contract prior to recording version 7."""
+        (
+            master_rows,
+            temp_rows,
+            table_xinfo_map,
+            index_list_map,
+            index_xinfo_map,
+            fk_list_map,
+            _,
+        ) = cls._collect_conn_metadata(conn)
+        ok, t_cnt, c_cnt, i_cnt, reasons = verify_application_v7_structure(
+            master_rows,
+            table_xinfo_map,
+            index_list_map,
+            index_xinfo_map,
+            fk_list_map,
+            temp_master_rows=temp_rows,
+        )
+        if not ok:
+            raise SchemaMigrationError(
+                f"Application Schema v7 structural check failed ({t_cnt}/{c_cnt}/{i_cnt}): {'; '.join(reasons)}"
+            )
+
+    @staticmethod
+    def _reject_unready_v7_or_staging_on_default_v6(conn: sqlite3.Connection) -> None:
+        """Refuse default v6 initialization/legacy writes against unready v7 or staging candidate schemas."""
+        master_rows = conn.execute(
+            "SELECT type, name, tbl_name FROM main.sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        existing_tables = {str(r["name"]) for r in master_rows if str(r["type"]).lower() == "table"}
+        existing_indexes = {str(r["name"]) for r in master_rows if str(r["type"]).lower() == "index"}
+
+        if FORBIDDEN_STAGING_JOURNAL_TABLE in existing_tables:
+            raise SchemaMigrationError(
+                "Default Schema v6 initialization refused: staging_run_journal present."
+            )
+        if any(t in existing_tables for t in APPLICATION_V7_ONLY_TABLES):
+            raise SchemaMigrationError(
+                "Default Schema v6 initialization refused: Application v7 table digest_batches present."
+            )
+        if any(idx in existing_indexes for idx in APPLICATION_V7_ONLY_INDEXES):
+            raise SchemaMigrationError(
+                "Default Schema v6 initialization refused: Application v7 indexes present."
+            )
+        for tbl, forbidden_cols in APPLICATION_V7_ONLY_COLUMNS.items():
+            if tbl in existing_tables:
+                cols = {str(r["name"]) for r in conn.execute(f"PRAGMA main.table_info({tbl})").fetchall()}
+                overlap = sorted(cols & forbidden_cols)
+                if overlap:
+                    raise SchemaMigrationError(
+                        f"Default Schema v6 initialization refused: Application v7 columns present on {tbl}: {overlap}."
+                    )
+        if "schema_migrations" in existing_tables:
+            ver_row = conn.execute("SELECT MAX(version) AS ver FROM schema_migrations").fetchone()
+            ver = ver_row["ver"] if ver_row else None
+            if type(ver) is int and ver > CURRENT_SCHEMA_VERSION:
+                raise SchemaMigrationError(
+                    f"Default Schema v6 initialization refused: database schema version {ver} exceeds {CURRENT_SCHEMA_VERSION}."
+                )
+
     def _init_db(self) -> None:
-        """Create tables, indexes, and run migrations."""
-        with self._connection() as conn:
+        """Create default Schema v6 tables, indexes, and run migrations atomically."""
+        with closing(sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)) as conn:
+            conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._reject_unready_v7_or_staging_on_default_v6(conn)
 
-            for ddl in get_all_init_statements():
-                conn.execute(ddl)
+                for ddl in get_all_init_statements():
+                    conn.execute(ddl)
 
-            # Check and safely add missing columns to pre-existing tables
-            cursor = conn.execute("PRAGMA table_info(notifications)")
-            existing_cols = {row["name"] for row in cursor.fetchall()}
-            for table, col, col_type in get_column_migrations():
-                if table == "notifications" and col not in existing_cols:
+                # Inspect and add missing legacy columns across all tables listed in get_column_migrations()
+                col_migrations = get_column_migrations()
+                cols_by_table: dict[str, set[str]] = {}
+                for tbl, _, _ in col_migrations:
+                    if tbl not in cols_by_table:
+                        cursor = conn.execute(f"PRAGMA table_info({tbl})")
+                        cols_by_table[tbl] = {row["name"] for row in cursor.fetchall()}
+                for table, col, col_type in col_migrations:
+                    if col not in cols_by_table[table]:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type};")
+                        cols_by_table[table].add(col)
+
+                # Record schema version LAST in migrations table
+                now_iso = utc_now().isoformat()
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO schema_migrations (version, applied_at, description)
+                    VALUES (?, ?, ?)
+                    """,
+                    (CURRENT_SCHEMA_VERSION, now_iso, "Current schema initialization"),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def _init_application_v7_db(self) -> None:
+        """Initialize fresh Application Schema v7 inside an atomic BEGIN IMMEDIATE transaction."""
+        with closing(sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                initial = self._inspect_conn_schema(conn)
+                if initial.state != SchemaProfileState.EMPTY_UNINITIALIZED:
+                    raise SchemaMigrationError(
+                        f"Fresh Application v7 initialization requires empty database; found {initial.state.value} "
+                        f"({'; '.join(initial.reasons)})"
+                    )
+
+                for ddl in get_application_v7_init_statements(if_not_exists=False):
+                    conn.execute(ddl)
+
+                self._verify_v7_structure_before_marker(conn)
+
+                now_iso = utc_now().isoformat()
+                conn.execute(
+                    """
+                    INSERT INTO schema_migrations (version, applied_at, description)
+                    VALUES (?, ?, ?)
+                    """,
+                    (APPLICATION_SCHEMA_V7_VERSION, now_iso, "Application Schema v7 offline initialization"),
+                )
+
+                verified = self._inspect_conn_schema(conn)
+                if verified.state != SchemaProfileState.EXACT_APPLICATION_V7:
+                    raise SchemaMigrationError(
+                        "Application Schema v7 post-init structural validation failed: "
+                        f"state={verified.state.value}; reasons={'; '.join(verified.reasons)}"
+                    )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def upgrade_owned_synthetic_fixture_to_v7(self) -> dict[str, Any]:
+        """Atomically upgrade an owned exact Historical v6 synthetic SQLite fixture to Application v7."""
+        self._assert_owned_synthetic_fixture()
+        with closing(sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                initial = self._inspect_conn_schema(conn)
+                if initial.state == SchemaProfileState.EXACT_APPLICATION_V7:
+                    conn.execute("ROLLBACK;")
+                    return {
+                        "status": "ALREADY_V7",
+                        "upgraded": False,
+                        "schema_version": APPLICATION_SCHEMA_V7_VERSION,
+                        "tables_count": initial.tables_count,
+                        "columns_count": initial.columns_count,
+                        "explicit_indexes_count": initial.explicit_indexes_count,
+                    }
+
+                if initial.state != SchemaProfileState.EXACT_HISTORICAL_V6:
+                    raise SchemaMigrationError(
+                        f"v6 -> Application v7 upgrade denied for starting profile {initial.state.value}: "
+                        f"{'; '.join(initial.reasons)}"
+                    )
+
+                # Ordered migration steps: tables -> columns -> dependent indexes -> structural check -> version marker LAST
+                for ddl in get_v6_to_v7_table_statements(if_not_exists=False):
+                    conn.execute(ddl)
+                for table, col, col_type in get_v6_to_v7_column_migrations():
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type};")
-                    existing_cols.add(col)
+                for idx_ddl in get_v6_to_v7_index_statements(if_not_exists=False):
+                    conn.execute(idx_ddl)
 
-            # Record schema version in migrations table
-            now_iso = utc_now().isoformat()
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO schema_migrations (version, applied_at, description)
-                VALUES (?, ?, ?)
-                """,
-                (CURRENT_SCHEMA_VERSION, now_iso, "Current schema initialization"),
-            )
+                # Step 5: Verify exact structural contract BEFORE recording version marker
+                self._verify_v7_structure_before_marker(conn)
+
+                # Step 6: Record schema version as the FINAL mutation
+                now_iso = utc_now().isoformat()
+                conn.execute(
+                    """
+                    INSERT INTO schema_migrations (version, applied_at, description)
+                    VALUES (?, ?, ?)
+                    """,
+                    (APPLICATION_SCHEMA_V7_VERSION, now_iso, "Application Schema v7 offline migration"),
+                )
+
+                verified = self._inspect_conn_schema(conn)
+                if verified.state != SchemaProfileState.EXACT_APPLICATION_V7:
+                    raise SchemaMigrationError(
+                        "Application Schema v7 post-upgrade structural validation failed: "
+                        f"state={verified.state.value}; reasons={'; '.join(verified.reasons)}"
+                    )
+                conn.execute("COMMIT;")
+                return {
+                    "status": "UPGRADED_V6_TO_V7",
+                    "upgraded": True,
+                    "schema_version": APPLICATION_SCHEMA_V7_VERSION,
+                    "tables_count": verified.tables_count,
+                    "columns_count": verified.columns_count,
+                    "explicit_indexes_count": verified.explicit_indexes_count,
+                }
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def inspect_schema_readonly(self) -> SchemaInspectionResult:
+        """Inspect and classify an owned synthetic SQLite fixture using strictly read-only mode."""
+        resolved = self._assert_owned_synthetic_fixture()
+        uri = f"file:{resolved.as_posix()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=15.0)) as ro_conn:
+            ro_conn.row_factory = sqlite3.Row
+            ro_conn.execute("PRAGMA query_only = ON;")
+            return self._inspect_conn_schema(ro_conn)
 
     def get_schema_version(self) -> int:
         with self._connection() as conn:

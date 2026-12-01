@@ -10,7 +10,7 @@ import base64
 import logging
 import math
 import re
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 import httpx
 
@@ -555,10 +555,107 @@ class TursoHTTPClient:
 
         return parsed_results
 
+    def _abort_with_verified_rollback(
+        self,
+        client: httpx.Client,
+        baton: Any,
+        original_error: Exception,
+        failure_context: str,
+    ) -> None:
+        """Send ROLLBACK + close on an active transaction baton and verify strict confirmation.
+
+        Raises:
+            TursoAmbiguousTransactionError: If baton is missing or ROLLBACK/close cannot be verified.
+            original_error: Re-raised if and only if ROLLBACK + close are unambiguously confirmed.
+        """
+        if not baton or not isinstance(baton, str) or not baton.strip():
+            raise TursoAmbiguousTransactionError(
+                f"Ambiguous transaction outcome (UNKNOWN): {failure_context} but server did not return a valid session baton to verify rollback. "
+                "The transaction state is unverified."
+            )
+
+        try:
+            rb_resp = client.post(
+                self.pipeline_url,
+                json={"baton": baton, "requests": [{"type": "execute", "stmt": {"sql": "ROLLBACK"}}, {"type": "close"}]},
+            )
+        except httpx.HTTPError as exc:
+            err_type = type(exc).__name__
+            raise TursoAmbiguousTransactionError(
+                f"Ambiguous transaction outcome (UNKNOWN): {failure_context} and rollback network request failed ({err_type}). "
+                "The transaction state is unverified."
+            ) from None
+
+        if rb_resp.status_code != 200:
+            raise TursoAmbiguousTransactionError(
+                f"Ambiguous transaction outcome (UNKNOWN): {failure_context} and rollback returned HTTP status {rb_resp.status_code}. "
+                "The transaction state is unverified."
+            )
+
+        try:
+            rb_data = rb_resp.json()
+        except Exception as exc:
+            err_type = type(exc).__name__
+            raise TursoAmbiguousTransactionError(
+                f"Ambiguous transaction outcome (UNKNOWN): {failure_context} and rollback response was malformed JSON ({err_type}). "
+                "The transaction state is unverified."
+            ) from None
+
+        if not isinstance(rb_data, dict):
+            raise TursoAmbiguousTransactionError(
+                f"Ambiguous transaction outcome (UNKNOWN): {failure_context} and rollback response root is not an object. "
+                "The transaction state is unverified."
+            )
+
+        rb_results = rb_data.get("results")
+        if not isinstance(rb_results, list) or len(rb_results) != 2:
+            raise TursoAmbiguousTransactionError(
+                f"Ambiguous transaction outcome (UNKNOWN): {failure_context} and rollback result list was missing, truncated, or had extra results. "
+                "The transaction state is unverified."
+            )
+
+        rb_exec = rb_results[0]
+        if not isinstance(rb_exec, dict) or rb_exec.get("type") != "ok":
+            raise TursoAmbiguousTransactionError(
+                f"Ambiguous transaction outcome (UNKNOWN): {failure_context} and ROLLBACK execution was not confirmed. "
+                "The transaction state is unverified."
+            )
+        try:
+            rb_query_result = _parse_hrana_exec_result(rb_exec)
+        except Exception:
+            raise TursoAmbiguousTransactionError(
+                f"Ambiguous transaction outcome (UNKNOWN): {failure_context} and ROLLBACK execution response was malformed. "
+                "The transaction state is unverified."
+            ) from None
+
+        if rb_query_result.cols or rb_query_result.rows:
+            raise TursoAmbiguousTransactionError(
+                f"Ambiguous transaction outcome (UNKNOWN): {failure_context} and ROLLBACK execution returned unexpected columns or rows. "
+                "The transaction state is unverified."
+            )
+
+        rb_close = rb_results[1]
+        if not isinstance(rb_close, dict) or rb_close.get("type") != "ok":
+            raise TursoAmbiguousTransactionError(
+                f"Ambiguous transaction outcome (UNKNOWN): {failure_context} and pipeline close was not confirmed. "
+                "The transaction state is unverified."
+            )
+        rb_close_resp = rb_close.get("response")
+        if rb_close_resp is not None and (
+            not isinstance(rb_close_resp, dict) or rb_close_resp.get("type") != "close"
+        ):
+            raise TursoAmbiguousTransactionError(
+                f"Ambiguous transaction outcome (UNKNOWN): {failure_context} and pipeline close response type was invalid. "
+                "The transaction state is unverified."
+            )
+
+        raise original_error
+
     def execute_transaction(
         self,
         statements: list[tuple[str, list[Any]]],
         max_rows: int = MAX_HRANA_RESULT_ROWS,
+        pre_commit_validator: Optional[Callable[[list[TursoQueryResult]], None]] = None,
     ) -> list[TursoQueryResult]:
         """Execute multiple SQL statements atomically in an explicit transaction over /v2/pipeline."""
         if not statements:
@@ -693,88 +790,23 @@ class TursoHTTPClient:
                 break
 
         if validation_error is not None:
-            if not baton or not isinstance(baton, str) or not baton.strip():
-                raise TursoAmbiguousTransactionError(
-                    "Ambiguous transaction outcome (UNKNOWN): statement validation failed but server did not return a valid session baton to verify rollback. "
-                    "The transaction state is unverified."
-                )
+            self._abort_with_verified_rollback(
+                client,
+                baton,
+                validation_error,
+                "statement validation failed",
+            )
 
+        if pre_commit_validator is not None:
             try:
-                rb_resp = client.post(
-                    self.pipeline_url,
-                    json={"baton": baton, "requests": [{"type": "execute", "stmt": {"sql": "ROLLBACK"}}, {"type": "close"}]},
-                )
-            except httpx.HTTPError as exc:
-                err_type = type(exc).__name__
-                raise TursoAmbiguousTransactionError(
-                    f"Ambiguous transaction outcome (UNKNOWN): statement validation failed and rollback network request failed ({err_type}). "
-                    "The transaction state is unverified."
-                ) from None
-
-            if rb_resp.status_code != 200:
-                raise TursoAmbiguousTransactionError(
-                    f"Ambiguous transaction outcome (UNKNOWN): statement validation failed and rollback returned HTTP status {rb_resp.status_code}. "
-                    "The transaction state is unverified."
-                )
-
-            try:
-                rb_data = rb_resp.json()
+                pre_commit_validator(parsed_results)
             except Exception as exc:
-                err_type = type(exc).__name__
-                raise TursoAmbiguousTransactionError(
-                    f"Ambiguous transaction outcome (UNKNOWN): statement validation failed and rollback response was malformed JSON ({err_type}). "
-                    "The transaction state is unverified."
-                ) from None
-
-            if not isinstance(rb_data, dict):
-                raise TursoAmbiguousTransactionError(
-                    "Ambiguous transaction outcome (UNKNOWN): statement validation failed and rollback response root is not an object. "
-                    "The transaction state is unverified."
+                self._abort_with_verified_rollback(
+                    client,
+                    baton,
+                    exc,
+                    "pre-COMMIT validation failed",
                 )
-
-            rb_results = rb_data.get("results")
-            if not isinstance(rb_results, list) or len(rb_results) != 2:
-                raise TursoAmbiguousTransactionError(
-                    "Ambiguous transaction outcome (UNKNOWN): statement validation failed and rollback result list was missing, truncated, or had extra results. "
-                    "The transaction state is unverified."
-                )
-
-            rb_exec = rb_results[0]
-            if not isinstance(rb_exec, dict) or rb_exec.get("type") != "ok":
-                raise TursoAmbiguousTransactionError(
-                    "Ambiguous transaction outcome (UNKNOWN): statement validation failed and ROLLBACK execution was not confirmed. "
-                    "The transaction state is unverified."
-                )
-            try:
-                rb_query_result = _parse_hrana_exec_result(rb_exec)
-            except Exception:
-                raise TursoAmbiguousTransactionError(
-                    "Ambiguous transaction outcome (UNKNOWN): statement validation failed and ROLLBACK execution response was malformed. "
-                    "The transaction state is unverified."
-                ) from None
-
-            if rb_query_result.cols or rb_query_result.rows:
-                raise TursoAmbiguousTransactionError(
-                    "Ambiguous transaction outcome (UNKNOWN): statement validation failed and ROLLBACK execution returned unexpected columns or rows. "
-                    "The transaction state is unverified."
-                )
-
-            rb_close = rb_results[1]
-            if not isinstance(rb_close, dict) or rb_close.get("type") != "ok":
-                raise TursoAmbiguousTransactionError(
-                    "Ambiguous transaction outcome (UNKNOWN): statement validation failed and pipeline close was not confirmed. "
-                    "The transaction state is unverified."
-                )
-            rb_close_resp = rb_close.get("response")
-            if rb_close_resp is not None and (
-                not isinstance(rb_close_resp, dict) or rb_close_resp.get("type") != "close"
-            ):
-                raise TursoAmbiguousTransactionError(
-                    "Ambiguous transaction outcome (UNKNOWN): statement validation failed and pipeline close response type was invalid. "
-                    "The transaction state is unverified."
-                )
-
-            raise validation_error
 
         # Enforce that session baton exists for multi-statement transaction
         if not baton:

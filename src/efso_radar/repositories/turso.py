@@ -8,7 +8,8 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Literal, Optional
+from urllib.parse import urlparse
 import httpx
 
 from efso_radar.domain import (
@@ -41,13 +42,79 @@ from efso_radar.domain import (
 )
 from efso_radar.repositories.base import StateRepository
 from efso_radar.repositories.schema import (
+    APPLICATION_SCHEMA_V7_VERSION,
+    APPLICATION_V7_ONLY_COLUMNS,
+    APPLICATION_V7_ONLY_INDEXES,
+    APPLICATION_V7_ONLY_TABLES,
     CURRENT_SCHEMA_VERSION,
+    FORBIDDEN_STAGING_JOURNAL_TABLE,
+    SchemaInspectionResult,
+    SchemaMigrationError,
+    SchemaProfileState,
+    classify_observed_schema,
     get_all_init_statements,
+    get_application_v7_init_statements,
+    get_canonical_application_v7_profile,
+    get_canonical_historical_v6_profile,
     get_column_migrations,
+    get_v6_to_v7_column_migrations,
+    get_v6_to_v7_index_statements,
+    get_v6_to_v7_table_statements,
+    verify_application_v7_structure,
 )
-from efso_radar.repositories.turso_client import TursoClientError, TursoHTTPClient
+from efso_radar.repositories.turso_client import (
+    TursoAmbiguousTransactionError,
+    TursoClientError,
+    TursoHTTPClient,
+    TursoQueryResult,
+)
 
 logger = logging.getLogger("efso-radar.repository.turso")
+
+_SYNTHETIC_TURSO_ALLOWED_HOST_SUFFIXES = (".test", ".invalid", ".internal", ".example")
+_SYNTHETIC_TURSO_ALLOWED_EXACT_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+
+
+def _validate_synthetic_turso_target(
+    database_url: str,
+    auth_token: str,
+    transport: Optional[httpx.BaseTransport],
+) -> None:
+    """Enforce strict synthetic-only Turso endpoint, credential, and MockTransport pinning before I/O."""
+    if not isinstance(transport, httpx.MockTransport):
+        raise PermissionError(
+            "Synthetic Application v7 Turso fixture requires an explicitly injected httpx.MockTransport."
+        )
+    if not database_url or not isinstance(database_url, str) or not database_url.strip():
+        raise PermissionError("Synthetic Application v7 Turso fixture requires a non-empty synthetic database_url.")
+
+    raw_lower = database_url.strip().lower()
+    if ".turso.io" in raw_lower or "efso-radar-staging" in raw_lower:
+        raise PermissionError(
+            "Safety violation: Application v7 synthetic Turso seam denies real/staging *.turso.io endpoints."
+        )
+
+    normalized_host_probe = raw_lower.replace("libsql://", "https://", 1) if raw_lower.startswith("libsql://") else raw_lower
+    if "://" not in normalized_host_probe:
+        normalized_host_probe = f"https://{normalized_host_probe}"
+    hostname = (urlparse(normalized_host_probe).hostname or "").lower()
+    is_allowed_host = (
+        hostname in _SYNTHETIC_TURSO_ALLOWED_EXACT_HOSTS
+        or any(hostname.endswith(sfx) for sfx in _SYNTHETIC_TURSO_ALLOWED_HOST_SUFFIXES)
+    )
+    if not hostname or not is_allowed_host:
+        raise PermissionError(
+            f"Safety violation: host '{hostname or '<empty>'}' is not an authorized synthetic Turso host."
+        )
+
+    token = (auth_token or "").strip()
+    if not token:
+        raise PermissionError("Synthetic Application v7 Turso fixture requires a synthetic non-empty auth_token.")
+    # Reject JWT-shaped tokens that resemble real Turso credentials
+    if token.count(".") == 2 and token.startswith("eyJ"):
+        raise PermissionError(
+            "Safety violation: JWT-shaped credential rejected by synthetic Application v7 Turso seam."
+        )
 
 _CLAIMABLE_NOTIFICATION_STATUSES = (
     DeliveryStatus.PENDING.value,
@@ -117,12 +184,71 @@ class TursoStateRepository(StateRepository):
         return f"TursoStateRepository({client_repr}, mode={mode_str})"
 
     def _init_db(self) -> None:
-        """Initialize Turso tables and migrations."""
+        """Initialize default Schema v6 tables and migrations without swallowing errors."""
         if getattr(self, "read_only", False):
             raise PermissionError("Cannot initialize database schema in read-only mode.")
+
+        # Refuse to initialize default v6 over unready Application v7 or historical staging candidate schemas
+        master_res = self.client.execute(
+            "SELECT type, name, tbl_name, sql FROM main.sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+        )
+        master_rows = master_res.fetchall()
+        existing_tables = {
+            str(r["name"])
+            for r in master_rows
+            if str(r.get("type") or "").lower() == "table" and r.get("name")
+        }
+        existing_indexes = {
+            str(r["name"])
+            for r in master_rows
+            if str(r.get("type") or "").lower() == "index" and r.get("name")
+        }
+
+        if FORBIDDEN_STAGING_JOURNAL_TABLE in existing_tables:
+            raise SchemaMigrationError(
+                "Default Schema v6 initialization refused: staging_run_journal present."
+            )
+        if any(t in existing_tables for t in APPLICATION_V7_ONLY_TABLES):
+            raise SchemaMigrationError(
+                "Default Schema v6 initialization refused: Application v7 table digest_batches present."
+            )
+        if any(idx in existing_indexes for idx in APPLICATION_V7_ONLY_INDEXES):
+            raise SchemaMigrationError(
+                "Default Schema v6 initialization refused: Application v7 indexes present."
+            )
+        for tbl, forbidden_cols in APPLICATION_V7_ONLY_COLUMNS.items():
+            if tbl in existing_tables:
+                col_res = self.client.execute(f"PRAGMA main.table_info({tbl})")
+                cols = {str(r["name"]) for r in col_res.fetchall() if r.get("name")}
+                overlap = sorted(cols & forbidden_cols)
+                if overlap:
+                    raise SchemaMigrationError(
+                        f"Default Schema v6 initialization refused: Application v7 columns present on {tbl}: {overlap}."
+                    )
+        if "schema_migrations" in existing_tables:
+            ver_res = self.client.execute("SELECT MAX(version) AS ver FROM schema_migrations")
+            ver_row = ver_res.fetchone()
+            ver = ver_row.get("ver") if ver_row else None
+            if type(ver) is int and ver > CURRENT_SCHEMA_VERSION:
+                raise SchemaMigrationError(
+                    f"Default Schema v6 initialization refused: database schema version {ver} exceeds {CURRENT_SCHEMA_VERSION}."
+                )
+
         stmts: list[tuple[str, list[Any]]] = [
             (ddl.strip(), []) for ddl in get_all_init_statements() if ddl.strip()
         ]
+
+        # Inspect and add missing legacy columns across ALL tables in get_column_migrations() before recording version
+        col_migrations = get_column_migrations()
+        checked_tables: dict[str, set[str]] = {}
+        for table, col, col_type in col_migrations:
+            if table in existing_tables and table not in checked_tables:
+                res = self.client.execute(f"PRAGMA main.table_info({table})")
+                checked_tables[table] = {str(row["name"]) for row in res.fetchall() if "name" in row}
+            if table in checked_tables and col not in checked_tables[table]:
+                stmts.append((f"ALTER TABLE {table} ADD COLUMN {col} {col_type};", []))
+                checked_tables[table].add(col)
+
         now_iso = utc_now().isoformat()
         stmts.append((
             """
@@ -131,17 +257,549 @@ class TursoStateRepository(StateRepository):
             """,
             [CURRENT_SCHEMA_VERSION, now_iso, "Turso schema initialization"],
         ))
-        self.client.execute_pipeline(stmts)
+        self.client.execute_transaction(stmts)
 
+    def _assert_pinned_synthetic_transport(self) -> None:
+        """Verify synthetic fixture authority and exact pinned MockTransport identity before any I/O."""
+        self._assert_writable()
+        if not getattr(self, "_synthetic_v7_authorized", False):
+            raise PermissionError(
+                "Application v7 Turso operation requires explicit synthetic fixture creation via "
+                "TursoStateRepository.create_synthetic_v7_fixture()."
+            )
+        pinned = getattr(self, "_pinned_synthetic_transport", None)
+        _validate_synthetic_turso_target(
+            self.client.database_url,
+            self.client.auth_token,
+            self.client.transport,
+        )
+        if pinned is None or self.client.transport is not pinned:
+            raise PermissionError(
+                "Hermetic transport boundary violation: TursoHTTPClient transport is missing or substituted."
+            )
+        inner_client = getattr(self.client, "_client", None)
+        if inner_client is not None:
+            if getattr(inner_client, "_transport", None) is not pinned:
+                raise PermissionError(
+                    "Hermetic transport boundary violation: cached httpx.Client transport does not match pinned MockTransport."
+                )
+            if getattr(inner_client, "_mounts", None):
+                raise PermissionError(
+                    "Hermetic transport boundary violation: unexpected mounted transports on cached httpx.Client."
+                )
+
+    @classmethod
+    def create_synthetic_v7_fixture(
+        cls,
+        database_url: str,
+        auth_token: str,
+        *,
+        transport: httpx.BaseTransport,
+        init_mode: Literal["none", "v6", "v7"] = "none",
+        read_only: bool = False,
+    ) -> TursoStateRepository:
+        """Create an explicitly authorized, transport-pinned synthetic Turso fixture."""
+        if read_only:
+            raise PermissionError(
+                "Cannot create writable synthetic v7 Turso fixture with read_only=True."
+            )
+        _validate_synthetic_turso_target(database_url, auth_token, transport)
+        repo = cls(
+            database_url=database_url,
+            auth_token=auth_token,
+            transport=transport,
+            init_schema=False,
+            read_only=False,
+        )
+        repo._synthetic_v7_authorized = True
+        repo._pinned_synthetic_transport = transport
+        repo._ambiguous_migration_state = False
+        if init_mode == "v6":
+            repo._init_db()
+        elif init_mode == "v7":
+            repo.initialize_application_v7_synthetic()
+        elif init_mode != "none":
+            raise ValueError(f"Unsupported init_mode: {init_mode!r}")
+        return repo
+
+    @classmethod
+    def reopen_synthetic_v7_fixture(
+        cls,
+        database_url: str,
+        auth_token: str,
+        *,
+        transport: httpx.BaseTransport,
+    ) -> TursoStateRepository:
+        """Reopen an existing synthetic Application v7 Turso fixture idempotently with zero DDL/DML writes."""
+        repo = cls.create_synthetic_v7_fixture(
+            database_url=database_url,
+            auth_token=auth_token,
+            transport=transport,
+            init_mode="none",
+        )
+        inspection = repo.inspect_schema_readonly_synthetic()
+        if inspection.state != SchemaProfileState.EXACT_APPLICATION_V7:
+            raise SchemaMigrationError(
+                "Synthetic v7 Turso fixture failed strict verification on reopen: "
+                f"state={inspection.state.value}; reasons={'; '.join(inspection.reasons)}"
+            )
+        return repo
+
+    def _collect_synthetic_schema_metadata(
+        self,
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        dict[str, list[dict[str, Any]]],
+        dict[str, list[dict[str, Any]]],
+        dict[str, list[dict[str, Any]]],
+        dict[str, list[dict[str, Any]]],
+        Optional[list[dict[str, Any]]],
+    ]:
+        """Collect schema metadata via read-only SELECT/PRAGMA queries over pinned MockTransport."""
+        self._assert_pinned_synthetic_transport()
+        master_rows = self.client.execute(
+            "SELECT type, name, tbl_name, sql FROM main.sqlite_master ORDER BY type, name, tbl_name"
+        ).fetchall()
+        temp_rows = self.client.execute(
+            "SELECT type, name, tbl_name, sql FROM temp.sqlite_master ORDER BY type, name, tbl_name"
+        ).fetchall()
+        table_xinfo_map: dict[str, list[dict[str, Any]]] = {}
+        index_list_map: dict[str, list[dict[str, Any]]] = {}
+        index_xinfo_map: dict[str, list[dict[str, Any]]] = {}
+        fk_list_map: dict[str, list[dict[str, Any]]] = {}
+
+        table_names = [
+            str(r["name"])
+            for r in master_rows
+            if str(r.get("type") or "").lower() == "table" and not str(r.get("name") or "").startswith("sqlite_")
+        ]
+        for tbl in table_names:
+            table_xinfo_map[tbl] = self.client.execute(f"PRAGMA main.table_xinfo({tbl})").fetchall()
+            idx_rows = self.client.execute(f"PRAGMA main.index_list({tbl})").fetchall()
+            index_list_map[tbl] = idx_rows
+            fk_list_map[tbl] = self.client.execute(f"PRAGMA main.foreign_key_list({tbl})").fetchall()
+            for idx_row in idx_rows:
+                idx_name = str(idx_row["name"])
+                index_xinfo_map[idx_name] = self.client.execute(f"PRAGMA main.index_xinfo({idx_name})").fetchall()
+
+        migration_rows: Optional[list[dict[str, Any]]] = None
+        if "schema_migrations" in table_names:
+            migration_rows = self.client.execute(
+                "SELECT version, applied_at, description FROM main.schema_migrations ORDER BY version ASC"
+            ).fetchall()
+
+        return (
+            master_rows,
+            temp_rows,
+            table_xinfo_map,
+            index_list_map,
+            index_xinfo_map,
+            fk_list_map,
+            migration_rows,
+        )
+
+    def inspect_schema_readonly_synthetic(self) -> SchemaInspectionResult:
+        """Read-only inspection and classification of synthetic Turso fixture (allowed post-UNKNOWN)."""
+        self._assert_pinned_synthetic_transport()
+        (
+            master_rows,
+            temp_rows,
+            table_xinfo_map,
+            index_list_map,
+            index_xinfo_map,
+            fk_list_map,
+            migration_rows,
+        ) = self._collect_synthetic_schema_metadata()
+        return classify_observed_schema(
+            master_rows=master_rows,
+            table_xinfo_map=table_xinfo_map,
+            index_list_map=index_list_map,
+            index_xinfo_map=index_xinfo_map,
+            fk_list_map=fk_list_map,
+            migration_rows=migration_rows,
+            temp_master_rows=temp_rows,
+        )
+
+    def _build_in_tx_v7_validation_queries(
+        self,
+        expected_v7_tables: list[str],
+        expected_v7_indexes: list[str],
+    ) -> list[tuple[str, list[Any]]]:
+        """Return ordered SQL queries to capture full v7 schema metadata inside an active transaction."""
+        queries: list[tuple[str, list[Any]]] = [
+            ("SELECT type, name, tbl_name, sql FROM main.sqlite_master ORDER BY type, name, tbl_name", []),
+            ("SELECT type, name, tbl_name, sql FROM temp.sqlite_master ORDER BY type, name, tbl_name", []),
+        ]
+        for tbl in expected_v7_tables:
+            queries.append((f"PRAGMA main.table_xinfo({tbl})", []))
+            queries.append((f"PRAGMA main.index_list({tbl})", []))
+            queries.append((f"PRAGMA main.foreign_key_list({tbl})", []))
+        for idx_name in expected_v7_indexes:
+            queries.append((f"PRAGMA main.index_xinfo({idx_name})", []))
+        return queries
+
+    @staticmethod
+    def _parse_in_tx_v7_metadata(
+        results: list[TursoQueryResult],
+        start_idx: int,
+        expected_v7_tables: list[str],
+        expected_v7_indexes: list[str],
+    ) -> tuple[
+        int,
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        dict[str, list[dict[str, Any]]],
+        dict[str, list[dict[str, Any]]],
+        dict[str, list[dict[str, Any]]],
+        dict[str, list[dict[str, Any]]],
+    ]:
+        cursor = start_idx
+        master_rows = results[cursor].fetchall()
+        cursor += 1
+        temp_rows = results[cursor].fetchall()
+        cursor += 1
+
+        table_xinfo_map: dict[str, list[dict[str, Any]]] = {}
+        index_list_map: dict[str, list[dict[str, Any]]] = {}
+        fk_list_map: dict[str, list[dict[str, Any]]] = {}
+        for tbl in expected_v7_tables:
+            table_xinfo_map[tbl] = results[cursor].fetchall()
+            cursor += 1
+            index_list_map[tbl] = results[cursor].fetchall()
+            cursor += 1
+            fk_list_map[tbl] = results[cursor].fetchall()
+            cursor += 1
+
+        index_xinfo_map: dict[str, list[dict[str, Any]]] = {}
+        for idx_name in expected_v7_indexes:
+            index_xinfo_map[idx_name] = results[cursor].fetchall()
+            cursor += 1
+
+        return (
+            cursor,
+            master_rows,
+            temp_rows,
+            table_xinfo_map,
+            index_list_map,
+            index_xinfo_map,
+            fk_list_map,
+        )
+
+    @staticmethod
+    def _expected_v7_all_index_names() -> list[str]:
+        v7_profile = get_canonical_application_v7_profile()
+        names = set(v7_profile.explicit_indexes.keys())
+        for tbl in v7_profile.tables:
+            names.add(f"sqlite_autoindex_{tbl}_1")
+        names.add("sqlite_autoindex_digest_batches_2")
+        names.add("sqlite_autoindex_telegram_delivery_records_2")
+        return sorted(names)
+
+    def initialize_application_v7_synthetic(
+        self,
+        *,
+        _extra_pre_commit_validator: Optional[Callable[[list[TursoQueryResult]], None]] = None,
+    ) -> dict[str, Any]:
+        """Atomically initialize fresh Application Schema v7 on an authorized synthetic Turso fixture."""
+        self._assert_pinned_synthetic_transport()
+        if getattr(self, "_ambiguous_migration_state", False):
+            raise TursoAmbiguousTransactionError(
+                "Ambiguous previous migration outcome (UNKNOWN): automatic retry denied. "
+                "Use read-only synthetic inspection only."
+            )
+
+        pre_state = self.inspect_schema_readonly_synthetic()
+        if pre_state.state == SchemaProfileState.EXACT_APPLICATION_V7:
+            return {
+                "status": "ALREADY_V7",
+                "upgraded": False,
+                "schema_version": APPLICATION_SCHEMA_V7_VERSION,
+                "tables_count": pre_state.tables_count,
+                "columns_count": pre_state.columns_count,
+                "explicit_indexes_count": pre_state.explicit_indexes_count,
+            }
+        if pre_state.state != SchemaProfileState.EMPTY_UNINITIALIZED:
+            raise SchemaMigrationError(
+                f"Fresh Application v7 initialization requires empty database; found {pre_state.state.value} "
+                f"({'; '.join(pre_state.reasons)})"
+            )
+
+        v7_profile = get_canonical_application_v7_profile()
+        expected_v7_tables = sorted(v7_profile.tables.keys())
+        expected_v7_indexes = self._expected_v7_all_index_names()
+
+        stmts: list[tuple[str, list[Any]]] = []
+        # Step 1 (in-TX fence): verify DB is still uninitialized inside the same transaction
+        idx_fence_main = len(stmts)
+        stmts.append(("SELECT type, name, tbl_name, sql FROM main.sqlite_master ORDER BY type, name, tbl_name", []))
+        idx_fence_temp = len(stmts)
+        stmts.append(("SELECT type, name, tbl_name, sql FROM temp.sqlite_master ORDER BY type, name, tbl_name", []))
+
+        # Steps 2-4: Ordered tables and explicit indexes
+        for ddl in get_application_v7_init_statements(if_not_exists=False):
+            stmts.append((ddl.strip(), []))
+
+        # Step 5: In-TX structural inspection BEFORE recording schema version
+        idx_post_struct_start = len(stmts)
+        stmts.extend(self._build_in_tx_v7_validation_queries(expected_v7_tables, expected_v7_indexes))
+
+        # Step 6: Record schema version as the FINAL mutation
+        now_iso = utc_now().isoformat()
+        idx_marker_insert = len(stmts)
+        stmts.append((
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
+            [APPLICATION_SCHEMA_V7_VERSION, now_iso, "Turso Application Schema v7 synthetic initialization"],
+        ))
+        idx_marker_select = len(stmts)
+        stmts.append(("SELECT version, applied_at, description FROM main.schema_migrations ORDER BY version ASC", []))
+
+        def _pre_commit_validate(parsed_results: list[TursoQueryResult]) -> None:
+            # Verify Step 1 in-TX fence before any DDL changes took effect on a non-empty DB
+            if parsed_results[idx_fence_main].fetchall() or parsed_results[idx_fence_temp].fetchall():
+                raise SchemaMigrationError(
+                    "In-transaction fence aborted Application v7 init: database was modified concurrently before BEGIN."
+                )
+
+            (
+                _,
+                master_rows,
+                temp_rows,
+                table_xinfo_map,
+                index_list_map,
+                index_xinfo_map,
+                fk_list_map,
+            ) = self._parse_in_tx_v7_metadata(
+                parsed_results,
+                idx_post_struct_start,
+                expected_v7_tables,
+                expected_v7_indexes,
+            )
+            ok, t_cnt, c_cnt, i_cnt, reasons = verify_application_v7_structure(
+                master_rows,
+                table_xinfo_map,
+                index_list_map,
+                index_xinfo_map,
+                fk_list_map,
+                temp_master_rows=temp_rows,
+            )
+            if not ok:
+                raise SchemaMigrationError(
+                    f"Pre-COMMIT v7 structural validation failed ({t_cnt}/{c_cnt}/{i_cnt}): {'; '.join(reasons)}"
+                )
+
+            if parsed_results[idx_marker_insert].affected_row_count != 1:
+                raise SchemaMigrationError(
+                    f"Unexpected affected_row_count={parsed_results[idx_marker_insert].affected_row_count} "
+                    "recording schema version 7."
+                )
+
+            post_cls = classify_observed_schema(
+                master_rows=master_rows,
+                table_xinfo_map=table_xinfo_map,
+                index_list_map=index_list_map,
+                index_xinfo_map=index_xinfo_map,
+                fk_list_map=fk_list_map,
+                migration_rows=parsed_results[idx_marker_select].fetchall(),
+                temp_master_rows=temp_rows,
+            )
+            if post_cls.state != SchemaProfileState.EXACT_APPLICATION_V7:
+                raise SchemaMigrationError(
+                    f"Pre-COMMIT final schema classification failed: {post_cls.state.value} "
+                    f"({'; '.join(post_cls.reasons)})"
+                )
+
+            if _extra_pre_commit_validator is not None:
+                _extra_pre_commit_validator(parsed_results)
+
+        self._assert_pinned_synthetic_transport()
         try:
-            res = self.client.execute("PRAGMA table_info(notifications)")
-            existing_cols = {row["name"] for row in res.fetchall() if "name" in row}
-            for table, col, col_type in get_column_migrations():
-                if table == "notifications" and col not in existing_cols:
-                    self.client.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type};")
-                    existing_cols.add(col)
-        except Exception as exc:
-            logger.debug("Turso column migration check: %s", exc)
+            self.client.execute_transaction(stmts, pre_commit_validator=_pre_commit_validate)
+        except TursoAmbiguousTransactionError:
+            self._ambiguous_migration_state = True
+            raise
+
+        return {
+            "status": "INITIALIZED_V7",
+            "upgraded": False,
+            "schema_version": APPLICATION_SCHEMA_V7_VERSION,
+            "tables_count": v7_profile.expected_table_count,
+            "columns_count": v7_profile.expected_column_count,
+            "explicit_indexes_count": v7_profile.expected_explicit_index_count,
+        }
+
+    def upgrade_v6_to_application_v7_synthetic(
+        self,
+        *,
+        _extra_pre_commit_validator: Optional[Callable[[list[TursoQueryResult]], None]] = None,
+    ) -> dict[str, Any]:
+        """Atomically upgrade an exact Historical v6 synthetic Turso fixture to Application Schema v7."""
+        self._assert_pinned_synthetic_transport()
+        if getattr(self, "_ambiguous_migration_state", False):
+            raise TursoAmbiguousTransactionError(
+                "Ambiguous previous migration outcome (UNKNOWN): automatic retry denied. "
+                "Use read-only synthetic inspection only."
+            )
+
+        pre_state = self.inspect_schema_readonly_synthetic()
+        if pre_state.state == SchemaProfileState.EXACT_APPLICATION_V7:
+            return {
+                "status": "ALREADY_V7",
+                "upgraded": False,
+                "schema_version": APPLICATION_SCHEMA_V7_VERSION,
+                "tables_count": pre_state.tables_count,
+                "columns_count": pre_state.columns_count,
+                "explicit_indexes_count": pre_state.explicit_indexes_count,
+            }
+        if pre_state.state != SchemaProfileState.EXACT_HISTORICAL_V6:
+            raise SchemaMigrationError(
+                f"v6 -> Application v7 upgrade denied for starting profile {pre_state.state.value}: "
+                f"{'; '.join(pre_state.reasons)}"
+            )
+
+        v6_profile = get_canonical_historical_v6_profile()
+        v7_profile = get_canonical_application_v7_profile()
+        expected_v6_tables = sorted(v6_profile.tables.keys())
+        expected_v6_indexes = sorted(
+            set(v6_profile.explicit_indexes.keys())
+            | {f"sqlite_autoindex_{t}_1" for t in v6_profile.tables}
+            | {"sqlite_autoindex_telegram_delivery_records_2"}
+        )
+        expected_v7_tables = sorted(v7_profile.tables.keys())
+        expected_v7_indexes = self._expected_v7_all_index_names()
+
+        stmts: list[tuple[str, list[Any]]] = []
+        # Step 1 (in-TX fence): revalidate exact starting v6 profile INSIDE the transaction before mutating
+        idx_pre_struct_start = len(stmts)
+        stmts.extend(self._build_in_tx_v7_validation_queries(expected_v6_tables, expected_v6_indexes))
+        idx_pre_migrations = len(stmts)
+        stmts.append(("SELECT version, applied_at, description FROM main.schema_migrations ORDER BY version ASC", []))
+
+        # Step 2: Create digest_batches table
+        for ddl in get_v6_to_v7_table_statements(if_not_exists=False):
+            stmts.append((ddl.strip(), []))
+
+        # Step 3: Add 6 nullable columns
+        for table, col, col_type in get_v6_to_v7_column_migrations():
+            stmts.append((f"ALTER TABLE {table} ADD COLUMN {col} {col_type};", []))
+
+        # Step 4: Create 5 dependent indexes strictly AFTER column additions
+        for idx_ddl in get_v6_to_v7_index_statements(if_not_exists=False):
+            stmts.append((idx_ddl.strip(), []))
+
+        # Step 5: Re-inspect complete v7 schema structure BEFORE version marker
+        idx_post_struct_start = len(stmts)
+        stmts.extend(self._build_in_tx_v7_validation_queries(expected_v7_tables, expected_v7_indexes))
+
+        # Step 6: Record schema version 7 as the FINAL mutation
+        now_iso = utc_now().isoformat()
+        idx_marker_insert = len(stmts)
+        stmts.append((
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
+            [APPLICATION_SCHEMA_V7_VERSION, now_iso, "Turso Application Schema v7 synthetic migration"],
+        ))
+        idx_marker_select = len(stmts)
+        stmts.append(("SELECT version, applied_at, description FROM main.schema_migrations ORDER BY version ASC", []))
+
+        def _pre_commit_validate(parsed_results: list[TursoQueryResult]) -> None:
+            # Verify Step 1 in-TX fence matches exact historical v6 before DDL ran
+            (
+                _,
+                pre_master,
+                pre_temp,
+                pre_xinfo,
+                pre_idx_list,
+                pre_idx_xinfo,
+                pre_fk,
+            ) = self._parse_in_tx_v7_metadata(
+                parsed_results,
+                idx_pre_struct_start,
+                expected_v6_tables,
+                expected_v6_indexes,
+            )
+            pre_cls = classify_observed_schema(
+                master_rows=pre_master,
+                table_xinfo_map=pre_xinfo,
+                index_list_map=pre_idx_list,
+                index_xinfo_map=pre_idx_xinfo,
+                fk_list_map=pre_fk,
+                migration_rows=parsed_results[idx_pre_migrations].fetchall(),
+                temp_master_rows=pre_temp,
+            )
+            if pre_cls.state != SchemaProfileState.EXACT_HISTORICAL_V6:
+                raise SchemaMigrationError(
+                    f"In-transaction fence aborted upgrade: starting state drifted to {pre_cls.state.value} "
+                    f"({'; '.join(pre_cls.reasons)})"
+                )
+
+            # Verify Step 5 post-migration structure matches exact Application v7
+            (
+                _,
+                post_master,
+                post_temp,
+                post_xinfo,
+                post_idx_list,
+                post_idx_xinfo,
+                post_fk,
+            ) = self._parse_in_tx_v7_metadata(
+                parsed_results,
+                idx_post_struct_start,
+                expected_v7_tables,
+                expected_v7_indexes,
+            )
+            ok, t_cnt, c_cnt, i_cnt, reasons = verify_application_v7_structure(
+                post_master,
+                post_xinfo,
+                post_idx_list,
+                post_idx_xinfo,
+                post_fk,
+                temp_master_rows=post_temp,
+            )
+            if not ok:
+                raise SchemaMigrationError(
+                    f"Pre-COMMIT v7 structural validation failed ({t_cnt}/{c_cnt}/{i_cnt}): {'; '.join(reasons)}"
+                )
+
+            # Verify Step 6 & Step 7: affected_row_count == 1 & final schema_migrations valid
+            if parsed_results[idx_marker_insert].affected_row_count != 1:
+                raise SchemaMigrationError(
+                    f"Unexpected affected_row_count={parsed_results[idx_marker_insert].affected_row_count} "
+                    "recording schema version 7."
+                )
+
+            post_cls = classify_observed_schema(
+                master_rows=post_master,
+                table_xinfo_map=post_xinfo,
+                index_list_map=post_idx_list,
+                index_xinfo_map=post_idx_xinfo,
+                fk_list_map=post_fk,
+                migration_rows=parsed_results[idx_marker_select].fetchall(),
+                temp_master_rows=post_temp,
+            )
+            if post_cls.state != SchemaProfileState.EXACT_APPLICATION_V7:
+                raise SchemaMigrationError(
+                    f"Pre-COMMIT final schema classification failed: {post_cls.state.value} "
+                    f"({'; '.join(post_cls.reasons)})"
+                )
+
+            if _extra_pre_commit_validator is not None:
+                _extra_pre_commit_validator(parsed_results)
+
+        self._assert_pinned_synthetic_transport()
+        try:
+            self.client.execute_transaction(stmts, pre_commit_validator=_pre_commit_validate)
+        except TursoAmbiguousTransactionError:
+            self._ambiguous_migration_state = True
+            raise
+
+        return {
+            "status": "UPGRADED_V6_TO_V7",
+            "upgraded": True,
+            "schema_version": APPLICATION_SCHEMA_V7_VERSION,
+            "tables_count": v7_profile.expected_table_count,
+            "columns_count": v7_profile.expected_column_count,
+            "explicit_indexes_count": v7_profile.expected_explicit_index_count,
+        }
 
 
     def get_schema_version(self) -> int:
