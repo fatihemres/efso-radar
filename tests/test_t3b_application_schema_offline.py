@@ -1876,6 +1876,7 @@ class TestApplicationSchemaV7ContractsAndMigrations(unittest.TestCase):
         decoy_other = self.root / "decoy_other_close.db"
         decoy_other.touch()
         close_repo = SqliteStateRepository.create_owned_synthetic_fixture(owned_close, target_schema_version=7)
+        orig_close_path = close_repo.db_path
 
         cl_lstat, cl_stat, cl_islink, cl_resolve = _spy_reject(("radar.db", "decoy_other_close.db"))
         with (
@@ -1891,10 +1892,10 @@ class TestApplicationSchemaV7ContractsAndMigrations(unittest.TestCase):
             with self.assertRaises(DeliveryStateError):
                 close_repo.close()
 
-        close_repo.db_path = owned_close
-        owned_close.unlink()
+        close_repo.db_path = orig_close_path
+        orig_close_path.unlink()
         close_repo.close()
-        self.assertFalse(owned_close.exists())
+        self.assertFalse(orig_close_path.exists())
 
     def test_18_review2_strict_hrana_evidence_stage1_ro_and_pinned_guards(self):
         """Verify strict Hrana affected_row_count/cols, empty descriptor checks, Stage 1 RO, BEGIN tails, and pinned no-validator rollback."""
