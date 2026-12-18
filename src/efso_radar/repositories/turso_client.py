@@ -330,7 +330,12 @@ def deserialize_hrana_value(item: Any) -> Any:
         raise TursoClientError("Unrecognized or unsupported Hrana cell type.")
 
 
-def _parse_hrana_exec_result(res: Any, max_rows: int = MAX_HRANA_RESULT_ROWS) -> TursoQueryResult:
+def _parse_hrana_exec_result(
+    res: Any,
+    max_rows: int = MAX_HRANA_RESULT_ROWS,
+    *,
+    strict: bool = False,
+) -> TursoQueryResult:
     """Validate and decode a single Hrana execute statement result object."""
     if not isinstance(res, dict):
         raise TursoClientError(f"Malformed statement result: expected dict, got {type(res).__name__}.")
@@ -361,10 +366,17 @@ def _parse_hrana_exec_result(res: Any, max_rows: int = MAX_HRANA_RESULT_ROWS) ->
         raise TursoClientError("Missing or invalid 'cols' list in execute result.")
 
     cols: list[str] = []
+    seen_cols_lower: set[str] = set()
     for i, c in enumerate(raw_cols):
         if not isinstance(c, dict) or not isinstance(c.get("name"), str) or not c.get("name"):
             raise TursoClientError(f"Invalid column descriptor at index {i} in Hrana result.")
-        cols.append(c["name"])
+        col_name = c["name"]
+        if strict:
+            col_key = col_name.lower()
+            if col_key in seen_cols_lower:
+                raise TursoClientError("Duplicate column descriptor in Hrana execute result.")
+            seen_cols_lower.add(col_key)
+        cols.append(col_name)
 
     raw_rows = exec_result.get("rows")
     if not isinstance(raw_rows, list):
@@ -386,12 +398,30 @@ def _parse_hrana_exec_result(res: Any, max_rows: int = MAX_HRANA_RESULT_ROWS) ->
             row_dict[col_name] = deserialize_hrana_value(cell)
         parsed_rows.append(row_dict)
 
-    affected = exec_result.get("affected_row_count", 0)
-    if not isinstance(affected, int) or affected < 0:
-        affected = 0
-    last_id = exec_result.get("last_insert_rowid")
-    if last_id is not None and (not isinstance(last_id, int) or last_id < 0):
-        last_id = None
+    if strict:
+        if "affected_row_count" not in exec_result:
+            raise TursoClientError("Missing affected_row_count in Hrana execute result.")
+        raw_affected = exec_result["affected_row_count"]
+        if type(raw_affected) is not int or raw_affected < 0:
+            raise TursoClientError("Invalid affected_row_count in Hrana execute result.")
+        affected = raw_affected
+
+        raw_last_id = exec_result.get("last_insert_rowid")
+        if raw_last_id is None:
+            last_id = None
+        elif type(raw_last_id) is int and raw_last_id >= 0:
+            last_id = raw_last_id
+        elif isinstance(raw_last_id, str) and re.fullmatch(r"\d+", raw_last_id):
+            last_id = int(raw_last_id)
+        else:
+            raise TursoClientError("Invalid last_insert_rowid in Hrana execute result.")
+    else:
+        affected = exec_result.get("affected_row_count", 0)
+        if type(affected) is not int or affected < 0:
+            affected = 0
+        last_id = exec_result.get("last_insert_rowid")
+        if last_id is not None and (type(last_id) is not int or last_id < 0):
+            last_id = None
 
     return TursoQueryResult(cols, parsed_rows, affected, last_id)
 
@@ -582,9 +612,10 @@ class TursoHTTPClient:
             if not isinstance(close_resp, dict) or close_resp.get("type") != "close":
                 raise TursoClientError("Pipeline close response type mismatch: expected 'close'.")
 
+        strict_parse = self._pre_dispatch_guard is not None
         parsed_results: list[TursoQueryResult] = []
         for res in raw_results[:-1]:
-            parsed_results.append(_parse_hrana_exec_result(res, max_rows=max_rows))
+            parsed_results.append(_parse_hrana_exec_result(res, max_rows=max_rows, strict=strict_parse))
 
         return parsed_results
 
@@ -684,7 +715,7 @@ class TursoHTTPClient:
                 "The transaction state is unverified."
             )
         try:
-            rb_query_result = _parse_hrana_exec_result(rb_exec)
+            rb_query_result = _parse_hrana_exec_result(rb_exec, strict=strict_close)
         except Exception as exc:
             _fail_unknown(
                 f"Ambiguous transaction outcome (UNKNOWN): {failure_context} and ROLLBACK execution response was malformed. "
@@ -719,7 +750,91 @@ class TursoHTTPClient:
                 "The transaction state is unverified."
             )
 
+        if isinstance(original_error, TursoAmbiguousTransactionError):
+            self._trigger_unknown_latch()
+            if on_unknown is not None:
+                on_unknown()
         raise original_error
+
+    def _handle_guarded_begin_error(
+        self,
+        client: httpx.Client,
+        raw_data: dict[str, Any],
+        raw_results: list[Any],
+        expected_len: int,
+    ) -> None:
+        """Verify non-contradictory tail and clean close after BEGIN error in guarded/staged transactions."""
+        begin_res = raw_results[0]
+        err = begin_res.get("error", {})
+        valid_code, category = _sanitize_hrana_error(err.get("code") if isinstance(err, dict) else None)
+
+        contradictory_tail = False
+        if len(raw_results) > 1:
+            if len(raw_results) != expected_len:
+                contradictory_tail = True
+            else:
+                for item in raw_results[1:]:
+                    if not isinstance(item, dict) or item.get("type") != "error":
+                        contradictory_tail = True
+                        break
+
+        baton = raw_data.get("baton")
+        if contradictory_tail:
+            self._trigger_unknown_latch()
+            contradictory_err = TursoAmbiguousTransactionError(
+                "Ambiguous transaction outcome (UNKNOWN): contradictory result tail after BEGIN error."
+            )
+            if isinstance(baton, str) and baton.strip():
+                self._abort_with_verified_rollback(
+                    client,
+                    baton,
+                    contradictory_err,
+                    "contradictory BEGIN error tail",
+                    strict_close=True,
+                )
+            raise contradictory_err
+
+        if baton is not None:
+            if not isinstance(baton, str) or not baton.strip():
+                self._trigger_unknown_latch()
+                raise TursoAmbiguousTransactionError(
+                    "Ambiguous transaction outcome (UNKNOWN): invalid session baton after BEGIN error."
+                )
+            try:
+                self._invoke_pre_dispatch_guard(client, is_mutating=False, allow_unknown_override=True)
+                close_resp = client.post(
+                    self.pipeline_url,
+                    json={"baton": baton, "requests": [{"type": "close"}]},
+                )
+                if close_resp.status_code != 200:
+                    raise TursoAmbiguousTransactionError(
+                        f"HTTP status {close_resp.status_code} closing session after BEGIN error."
+                    )
+                close_data = close_resp.json()
+                if not isinstance(close_data, dict):
+                    raise TursoAmbiguousTransactionError("Malformed close payload after BEGIN error.")
+                close_results = close_data.get("results")
+                if not isinstance(close_results, list) or len(close_results) != 1:
+                    raise TursoAmbiguousTransactionError("Invalid close results cardinality after BEGIN error.")
+                c0 = close_results[0]
+                c0_resp = c0.get("response") if isinstance(c0, dict) else None
+                if (
+                    not isinstance(c0, dict)
+                    or c0.get("type") != "ok"
+                    or not isinstance(c0_resp, dict)
+                    or c0_resp.get("type") != "close"
+                ):
+                    raise TursoAmbiguousTransactionError("Pipeline close not confirmed after BEGIN error.")
+            except TursoAmbiguousTransactionError:
+                self._trigger_unknown_latch()
+                raise
+            except Exception as exc:
+                self._trigger_unknown_latch()
+                raise TursoAmbiguousTransactionError(
+                    f"Ambiguous transaction outcome (UNKNOWN): BEGIN failed and session close could not be verified ({type(exc).__name__})."
+                ) from None
+
+        raise TursoClientError(f"Turso transaction BEGIN failed ({valid_code}): {category}")
 
     def _dispatch_verified_commit_and_close(
         self,
@@ -828,7 +943,7 @@ class TursoHTTPClient:
 
         if strict_ack:
             try:
-                commit_parsed = _parse_hrana_exec_result(commit_first)
+                commit_parsed = _parse_hrana_exec_result(commit_first, strict=True)
             except Exception:
                 self._trigger_unknown_latch()
                 raise TursoAmbiguousTransactionError(
@@ -889,7 +1004,7 @@ class TursoHTTPClient:
                 stmt_obj["args"] = [serialize_hrana_arg(a) for a in args]
             requests_payload.append({"type": "execute", "stmt": stmt_obj})
 
-        strict_guarded = pre_commit_validator is not None
+        strict_guarded = (pre_commit_validator is not None) or (self._pre_dispatch_guard is not None)
 
         client = self._get_client()
         self._invoke_pre_dispatch_guard(client, is_mutating=True)
@@ -955,11 +1070,12 @@ class TursoHTTPClient:
                 raise TursoAmbiguousTransactionError("Ambiguous transaction outcome (UNKNOWN): invalid BEGIN result format.")
             raise TursoClientError("Turso transaction response malformed: invalid BEGIN result format.")
         if begin_res.get("type") == "error":
+            if strict_guarded:
+                self._handle_guarded_begin_error(client, data, raw_results, len(requests_payload))
             err = begin_res.get("error", {})
             valid_code, category = _sanitize_hrana_error(err.get("code") if isinstance(err, dict) else None)
             if baton:
                 try:
-                    self._invoke_pre_dispatch_guard(client, is_mutating=False, allow_unknown_override=True)
                     client.post(
                         self.pipeline_url,
                         json={"baton": baton, "requests": [{"type": "close"}]},
@@ -983,7 +1099,7 @@ class TursoHTTPClient:
 
         if strict_guarded:
             try:
-                begin_parsed = _parse_hrana_exec_result(begin_res)
+                begin_parsed = _parse_hrana_exec_result(begin_res, strict=True)
             except Exception:
                 self._trigger_unknown_latch()
                 raise TursoAmbiguousTransactionError(
@@ -1085,7 +1201,7 @@ class TursoHTTPClient:
 
         for res in raw_results[1:]:
             try:
-                parsed_results.append(_parse_hrana_exec_result(res, max_rows=max_rows))
+                parsed_results.append(_parse_hrana_exec_result(res, max_rows=max_rows, strict=strict_guarded))
             except TursoClientError as exc:
                 validation_error = exc
                 break
@@ -1142,6 +1258,8 @@ class TursoHTTPClient:
             raise PermissionError("Transactions are prohibited on a read-only client.")
         if not preflight_statements:
             raise ValueError("execute_staged_transaction requires non-empty preflight_statements.")
+        for sql, _ in preflight_statements:
+            validate_read_only_sql(sql)
 
         def _build_requests(stmts: list[tuple[str, list[Any]]], *, include_begin: bool) -> list[dict[str, Any]]:
             reqs: list[dict[str, Any]] = []
@@ -1201,25 +1319,19 @@ class TursoHTTPClient:
                         "Ambiguous transaction outcome (UNKNOWN): invalid BEGIN result format."
                     )
                 if begin_res.get("type") == "error":
-                    err = begin_res.get("error", {})
-                    valid_code, category = _sanitize_hrana_error(err.get("code") if isinstance(err, dict) else None)
-                    if isinstance(raw_data.get("baton"), str) and raw_data["baton"].strip():
-                        try:
-                            self._invoke_pre_dispatch_guard(client, is_mutating=False, allow_unknown_override=True)
-                            client.post(
-                                self.pipeline_url,
-                                json={"baton": raw_data["baton"], "requests": [{"type": "close"}]},
-                            )
-                        except Exception:
-                            pass
-                    raise TursoClientError(f"Turso transaction BEGIN failed ({valid_code}): {category}")
+                    self._handle_guarded_begin_error(
+                        client,
+                        raw_data,
+                        raw_results,
+                        expected_user_count + 1,
+                    )
                 if begin_res.get("type") != "ok":
                     self._trigger_unknown_latch()
                     raise TursoAmbiguousTransactionError(
                         "Ambiguous transaction outcome (UNKNOWN): unexpected BEGIN response type."
                     )
                 try:
-                    begin_parsed = _parse_hrana_exec_result(begin_res)
+                    begin_parsed = _parse_hrana_exec_result(begin_res, strict=True)
                 except Exception:
                     self._trigger_unknown_latch()
                     raise TursoAmbiguousTransactionError(
@@ -1292,7 +1404,7 @@ class TursoHTTPClient:
             parsed: list[TursoQueryResult] = []
             for res in user_raw:
                 try:
-                    parsed.append(_parse_hrana_exec_result(res, max_rows=max_rows))
+                    parsed.append(_parse_hrana_exec_result(res, max_rows=max_rows, strict=True))
                 except TursoClientError as parse_exc:
                     self._trigger_unknown_latch()
                     self._abort_with_verified_rollback(

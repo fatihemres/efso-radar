@@ -110,6 +110,8 @@ class MockHranaFaultTransport(httpx.MockTransport):
         omit_stage2_baton: bool = False,
         truncate_results_on_sql_substring: str | None = None,
         truncate_only_in_tx: bool = False,
+        on_request_callback: object | None = None,
+        response_mutator: object | None = None,
     ):
         self.conn = conn
         self.fail_sql_substring = fail_sql_substring
@@ -121,6 +123,8 @@ class MockHranaFaultTransport(httpx.MockTransport):
         self.omit_stage2_baton = omit_stage2_baton
         self.truncate_results_on_sql_substring = truncate_results_on_sql_substring
         self.truncate_only_in_tx = truncate_only_in_tx
+        self.on_request_callback = on_request_callback
+        self.response_mutator = response_mutator
 
         self.request_count = 0
         self.commit_requests = 0
@@ -197,6 +201,8 @@ class MockHranaFaultTransport(httpx.MockTransport):
             for r in requests_list
             if r.get("type") == "execute"
         ]
+        if self.on_request_callback is not None:
+            self.on_request_callback(req_idx, sqls_in_batch, in_baton)  # type: ignore[operator]
         if (
             self.mutate_on_request_index is not None
             and req_idx == self.mutate_on_request_index
@@ -350,7 +356,10 @@ class MockHranaFaultTransport(httpx.MockTransport):
         ):
             results = results[:-1]
 
-        return httpx.Response(200, json={"baton": out_baton, "results": results})
+        resp = httpx.Response(200, json={"baton": out_baton, "results": results})
+        if self.response_mutator is not None:
+            resp = self.response_mutator(req_idx, sqls_in_batch, in_baton, requests_list, resp)  # type: ignore[operator]
+        return resp
 
 
 def _seed_historical_v6_rows(conn: sqlite3.Connection) -> dict[str, int]:
@@ -1769,6 +1778,376 @@ class TestApplicationSchemaV7ContractsAndMigrations(unittest.TestCase):
             validate_candidate_metadata_payload({"schema_version": 1, "reliability_score": float("inf")})
         with self.assertRaises(SchemaPayloadValidationError):
             compute_digest_snapshot_sha256({"schema_version": 1, "bad": float("nan")})
+
+    def test_17_review2_sqlite_uri_encoding_decoys_and_close_guard_ordering(self):
+        """Verify percent-encoded SQLite read-only URIs vs sibling decoys, lexical guard order, and close() checks."""
+        # 1. Sibling v6 decoys vs owned special-character v7 filenames
+        for decoy_name in ("owned", "owned pct.db"):
+            decoy_path = self.root / decoy_name
+            decoy_repo = SqliteStateRepository.create_owned_synthetic_fixture(decoy_path, target_schema_version=6)
+            decoy_repo.close()
+
+        special_names = ["owned#frag.db", "owned%20pct.db", "owned#a%25b.db"]
+        if os.name != "nt":
+            special_names.append("owned?other.db")
+
+        for idx, fname in enumerate(special_names):
+            with self.subTest(special_filename=fname):
+                target_path = self.root / fname
+                repo = SqliteStateRepository.create_owned_synthetic_fixture(target_path, target_schema_version=7)
+                marker_key = f"MARKER-{idx}-{fname}"
+                with repo._connection() as conn:
+                    conn.execute(
+                        "INSERT INTO run_locks (lock_key, worker_id, acquired_at, expires_at, heartbeat_at) "
+                        "VALUES (?, ?, '2026-12-01T00:00:00Z', '2026-12-01T01:00:00Z', '2026-12-01T00:00:00Z')",
+                        (marker_key, fname),
+                    )
+                non_wal_before = sorted(
+                    p.name for p in self.root.iterdir() if not p.name.endswith(("-wal", "-shm"))
+                )
+                insp = repo.inspect_schema_readonly()
+                self.assertEqual(insp.state, SchemaProfileState.EXACT_APPLICATION_V7)
+                self.assertEqual((insp.tables_count, insp.columns_count, insp.explicit_indexes_count), (16, 151, 20))
+                ownership = repo.get_synthetic_fixture_ownership()
+                repo.close()
+
+                reopened = SqliteStateRepository.reopen_owned_synthetic_v7_fixture(ownership)
+                with reopened._connection() as rconn:
+                    row = rconn.execute(
+                        "SELECT worker_id FROM run_locks WHERE lock_key = ?", (marker_key,)
+                    ).fetchone()
+                    self.assertIsNotNone(row)
+                    self.assertEqual(row["worker_id"], fname)
+                reopened.close()
+                non_wal_after = sorted(
+                    p.name for p in self.root.iterdir() if not p.name.endswith(("-wal", "-shm"))
+                )
+                self.assertEqual(non_wal_after, non_wal_before)
+
+        # 2. Unsafe lexical & non-temp targets rejected BEFORE resolve/islink/lstat/stat/mkdir
+        orig_lstat = os.lstat
+        orig_stat = os.stat
+        orig_islink = os.path.islink
+        orig_resolve = Path.resolve
+
+        def _spy_reject(markers: tuple[str, ...]):
+            def _check(p: object) -> None:
+                s = str(p).lower()
+                for m in markers:
+                    if m in s:
+                        raise AssertionError(f"Prohibited metadata probe on {m}: {p}")
+
+            def _lstat(p, *a, **kw):
+                _check(p)
+                return orig_lstat(p, *a, **kw)
+
+            def _stat(p, *a, **kw):
+                _check(p)
+                return orig_stat(p, *a, **kw)
+
+            def _islink(p):
+                _check(p)
+                return orig_islink(p)
+
+            def _resolve(self_path, *a, **kw):
+                _check(self_path)
+                return orig_resolve(self_path, *a, **kw)
+
+            return _lstat, _stat, _islink, _resolve
+
+        lstat_spy, stat_spy, islink_spy, resolve_spy = _spy_reject(("radar.db", "never_probe_non_temp"))
+        with (
+            patch("os.lstat", side_effect=lstat_spy),
+            patch("os.stat", side_effect=stat_spy),
+            patch("os.path.islink", side_effect=islink_spy),
+            patch.object(Path, "resolve", resolve_spy),
+            patch.object(Path, "mkdir", side_effect=AssertionError("mkdir must not run")),
+        ):
+            for bad_target in (
+                Path("data/radar.db"),
+                Path.home() / "never_probe_non_temp" / "v7.db",
+            ):
+                with self.assertRaises(DeliveryStateError):
+                    SqliteStateRepository.create_owned_synthetic_fixture(bad_target, target_schema_version=7)
+
+        # 3. close() rejects substituted lexical/decoy targets before probing target metadata,
+        #    and closes cleanly on an already-unlinked owned fixture.
+        owned_close = self.root / "owned_close_order.db"
+        decoy_other = self.root / "decoy_other_close.db"
+        decoy_other.touch()
+        close_repo = SqliteStateRepository.create_owned_synthetic_fixture(owned_close, target_schema_version=7)
+
+        cl_lstat, cl_stat, cl_islink, cl_resolve = _spy_reject(("radar.db", "decoy_other_close.db"))
+        with (
+            patch("os.lstat", side_effect=cl_lstat),
+            patch("os.stat", side_effect=cl_stat),
+            patch("os.path.islink", side_effect=cl_islink),
+            patch.object(Path, "resolve", cl_resolve),
+        ):
+            close_repo.db_path = Path("data/radar.db")
+            with self.assertRaises(DeliveryStateError):
+                close_repo.close()
+            close_repo.db_path = decoy_other
+            with self.assertRaises(DeliveryStateError):
+                close_repo.close()
+
+        close_repo.db_path = owned_close
+        owned_close.unlink()
+        close_repo.close()
+        self.assertFalse(owned_close.exists())
+
+    def test_18_review2_strict_hrana_evidence_stage1_ro_and_pinned_guards(self):
+        """Verify strict Hrana affected_row_count/cols, empty descriptor checks, Stage 1 RO, BEGIN tails, and pinned no-validator rollback."""
+        # 1. Boolean / missing / string / negative affected_row_count rejected -> UNKNOWN (0 COMMIT)
+        for bad_count in (True, False, None, "1", -1, 1.0):
+            with self.subTest(bad_affected_row_count=bad_count):
+                conn = sqlite3.connect(":memory:")
+                for ddl in get_schema_v6_init_statements():
+                    conn.execute(ddl)
+                conn.execute("INSERT INTO schema_migrations VALUES (6, '2026-10-20T10:00:00Z', 'v6')")
+                conn.commit()
+
+                def _mutate_affected(_idx, sqls, _baton, _reqs, resp, bad_val=bad_count):
+                    data = json.loads(resp.content.decode("utf-8"))
+                    for i, sql_u in enumerate(sqls):
+                        if "INSERT INTO SCHEMA_MIGRATIONS" in sql_u:
+                            res_obj = data["results"][i]["response"]["result"]
+                            if bad_val is None:
+                                res_obj.pop("affected_row_count", None)
+                            else:
+                                res_obj["affected_row_count"] = bad_val
+                    return httpx.Response(200, json=data)
+
+                t = MockHranaFaultTransport(conn, response_mutator=_mutate_affected)
+                repo = TursoStateRepository.create_synthetic_v7_fixture(
+                    "https://bad-affected.test", "synth", transport=t, init_mode="none"
+                )
+                with self.assertRaises(TursoAmbiguousTransactionError):
+                    repo.upgrade_v6_to_application_v7_synthetic()
+                self.assertEqual(t.commit_requests, 0)
+                with self.assertRaises(TursoAmbiguousTransactionError):
+                    repo.upgrade_v6_to_application_v7_synthetic()
+                conn.close()
+
+        # 2. Duplicate column descriptors rejected (Stage 1 -> UNKNOWN & 0 write SQL; inspect -> TursoClientError)
+        dup_conn = sqlite3.connect(":memory:")
+        self.addCleanup(dup_conn.close)
+        for ddl in get_schema_v6_init_statements():
+            dup_conn.execute(ddl)
+        dup_conn.execute("INSERT INTO schema_migrations VALUES (6, '2026-10-20T10:00:00Z', 'v6')")
+        dup_conn.commit()
+
+        inject_dup = {"active": False}
+
+        def _dup_cols_mutator(_idx, sqls, _baton, _reqs, resp):
+            if not inject_dup["active"] or "BEGIN" not in sqls:
+                return resp
+            data = json.loads(resp.content.decode("utf-8"))
+            data["results"][1]["response"]["result"]["cols"] = [
+                {"name": "type"},
+                {"name": "type"},
+                {"name": "tbl_name"},
+                {"name": "sql"},
+            ]
+            return httpx.Response(200, json=data)
+
+        dup_t = MockHranaFaultTransport(dup_conn, response_mutator=_dup_cols_mutator)
+        dup_repo = TursoStateRepository.create_synthetic_v7_fixture(
+            "https://dup-cols.test", "synth", transport=dup_t, init_mode="none"
+        )
+        inject_dup["active"] = True
+        with self.assertRaises(TursoAmbiguousTransactionError):
+            dup_repo.upgrade_v6_to_application_v7_synthetic()
+        self.assertEqual(dup_t.write_sqls, [])
+        self.assertEqual(dup_t.commit_requests, 0)
+
+        # Duplicate cols also rejected on read-only metadata read
+        ro_dup_inject = {"on": True}
+
+        def _ro_dup_mutator(_idx, sqls, _baton, _reqs, resp):
+            if ro_dup_inject["on"] and any("SQLITE_MASTER" in s for s in sqls):
+                data = json.loads(resp.content.decode("utf-8"))
+                data["results"][0]["response"]["result"]["cols"][1] = {"name": "type"}
+                return httpx.Response(200, json=data)
+            return resp
+
+        ro_dup_t = MockHranaFaultTransport(dup_conn, response_mutator=_ro_dup_mutator)
+        ro_dup_repo = TursoStateRepository.create_synthetic_v7_fixture(
+            "https://ro-dup-cols.test", "synth", transport=ro_dup_t, init_mode="none"
+        )
+        with self.assertRaises(TursoClientError):
+            ro_dup_repo.inspect_schema_readonly_synthetic()
+
+        # 3. Empty wrong column descriptors (cols=[], rows=[]) never treated as valid empty schema
+        empty_conn = sqlite3.connect(":memory:")
+        self.addCleanup(empty_conn.close)
+        stage1_empty_mode = {"mode": "ro_bad"}
+
+        def _empty_wrong_cols(_idx, sqls, _baton, _reqs, resp):
+            if stage1_empty_mode["mode"] == "ro_bad" and "BEGIN" not in sqls and any("SQLITE_MASTER" in s for s in sqls):
+                data = json.loads(resp.content.decode("utf-8"))
+                data["results"][0]["response"]["result"]["cols"] = []
+                data["results"][0]["response"]["result"]["rows"] = []
+                return httpx.Response(200, json=data)
+            if stage1_empty_mode["mode"] == "tx_bad" and "BEGIN" in sqls:
+                data = json.loads(resp.content.decode("utf-8"))
+                data["results"][1]["response"]["result"]["cols"] = []
+                data["results"][1]["response"]["result"]["rows"] = []
+                return httpx.Response(200, json=data)
+            return resp
+
+        empty_t = MockHranaFaultTransport(empty_conn, response_mutator=_empty_wrong_cols)
+        empty_repo = TursoStateRepository.create_synthetic_v7_fixture(
+            "https://empty-cols.test", "synth", transport=empty_t, init_mode="none"
+        )
+        with self.assertRaises(TursoClientError):
+            empty_repo.inspect_schema_readonly_synthetic()
+
+        stage1_empty_mode["mode"] = "tx_bad"
+        with self.assertRaises(TursoAmbiguousTransactionError):
+            empty_repo.initialize_application_v7_synthetic()
+        self.assertEqual(empty_t.write_sqls, [])
+        self.assertEqual(empty_t.commit_requests, 0)
+        with self.assertRaises(TursoAmbiguousTransactionError):
+            empty_repo.initialize_application_v7_synthetic()
+
+        # 4. Direct non-read-only Stage 1 statement rejected BEFORE BEGIN dispatch (0 HTTP requests)
+        s1_conn = sqlite3.connect(":memory:")
+        self.addCleanup(s1_conn.close)
+        s1_t = MockHranaFaultTransport(s1_conn)
+        s1_repo = TursoStateRepository.create_synthetic_v7_fixture(
+            "https://stage1-ro.test", "synth", transport=s1_t, init_mode="none"
+        )
+        reqs_before_s1 = s1_t.request_count
+        with self.assertRaises(ValueError):
+            s1_repo.client.execute_staged_transaction(
+                preflight_statements=[("CREATE TABLE evil (id TEXT)", [])],
+                preflight_validator=lambda _r: [],
+            )
+        self.assertEqual(s1_t.request_count, reqs_before_s1)
+
+        # 5. Contradictory BEGIN error tail & unverified BEGIN close -> UNKNOWN; clean BEGIN error -> TursoClientError
+        # 5a. Contradictory tail (BEGIN error + tail ok)
+        beg_conn = sqlite3.connect(":memory:")
+        self.addCleanup(beg_conn.close)
+
+        def _beg_contradictory(_idx, sqls, _baton, _reqs, _resp):
+            if "BEGIN" in sqls:
+                return httpx.Response(
+                    200,
+                    json={
+                        "baton": None,
+                        "results": [
+                            {"type": "error", "error": {"code": "SQLITE_BUSY", "message": "busy"}},
+                            {
+                                "type": "ok",
+                                "response": {
+                                    "type": "execute",
+                                    "result": {"cols": [{"name": "x"}], "rows": [], "affected_row_count": 0},
+                                },
+                            },
+                        ],
+                    },
+                )
+            return _resp
+
+        beg_t1 = MockHranaFaultTransport(beg_conn, response_mutator=_beg_contradictory)
+        beg_repo1 = TursoStateRepository.create_synthetic_v7_fixture(
+            "https://begin-tail.test", "synth", transport=beg_t1, init_mode="none"
+        )
+        with self.assertRaises(TursoAmbiguousTransactionError):
+            beg_repo1.client.execute_staged_transaction(
+                preflight_statements=[("SELECT 1", [])],
+                preflight_validator=lambda _r: [],
+            )
+        with self.assertRaises(TursoAmbiguousTransactionError):
+            beg_repo1.client.execute_transaction([("SELECT 1", [])])
+
+        # 5b. BEGIN error with open baton whose close fails HTTP 500 -> UNKNOWN
+        def _beg_unverified_close(_idx, sqls, in_baton, reqs, resp):
+            if "BEGIN" in sqls:
+                return httpx.Response(
+                    200,
+                    json={
+                        "baton": "open-baton-begin-err",
+                        "results": [
+                            {"type": "error", "error": {"code": "SQLITE_BUSY", "message": "busy"}},
+                            {"type": "error", "error": {"code": "SQLITE_ERROR", "message": "aborted"}},
+                        ],
+                    },
+                )
+            if in_baton == "open-baton-begin-err":
+                return httpx.Response(500, json={"error": "close dropped"})
+            return resp
+
+        beg_t2 = MockHranaFaultTransport(beg_conn, response_mutator=_beg_unverified_close)
+        beg_repo2 = TursoStateRepository.create_synthetic_v7_fixture(
+            "https://begin-close-fail.test", "synth", transport=beg_t2, init_mode="none"
+        )
+        with self.assertRaises(TursoAmbiguousTransactionError):
+            beg_repo2.client.execute_transaction([("SELECT 1", [])])
+
+        # 5c. Positive control: clean BEGIN error with baton=None -> deterministic TursoClientError, no UNKNOWN latch
+        def _beg_clean_err(_idx, sqls, _baton, _reqs, resp):
+            if "BEGIN" in sqls:
+                return httpx.Response(
+                    200,
+                    json={
+                        "baton": None,
+                        "results": [
+                            {"type": "error", "error": {"code": "SQLITE_BUSY", "message": "busy"}},
+                            {"type": "error", "error": {"code": "SQLITE_ERROR", "message": "not begun"}},
+                        ],
+                    },
+                )
+            return resp
+
+        beg_t3 = MockHranaFaultTransport(beg_conn, response_mutator=_beg_clean_err)
+        beg_repo3 = TursoStateRepository.create_synthetic_v7_fixture(
+            "https://begin-clean.test", "synth", transport=beg_t3, init_mode="none"
+        )
+        with self.assertRaises(TursoClientError) as beg_ctx:
+            beg_repo3.client.execute_transaction([("SELECT 1", [])])
+        self.assertNotIsInstance(beg_ctx.exception, TursoAmbiguousTransactionError)
+        self.assertEqual(beg_repo3.inspect_schema_readonly_synthetic().state, SchemaProfileState.EMPTY_UNINITIALIZED)
+
+        # 6. Pinned synthetic no-validator execute_transaction swaps transport before rollback -> 0 unsafe HTTP + UNKNOWN
+        pin_conn = sqlite3.connect(":memory:")
+        self.addCleanup(pin_conn.close)
+        for ddl in get_schema_v6_init_statements():
+            pin_conn.execute(ddl)
+        pin_conn.execute("INSERT INTO schema_migrations VALUES (6, '2026-10-20T10:00:00Z', 'v6')")
+        pin_conn.commit()
+        other_t = MockHranaFaultTransport(pin_conn)
+        holder: dict[str, TursoStateRepository] = {}
+
+        def _swap_after_begin(_idx, sqls, _baton):
+            if "BEGIN" in sqls and "repo" in holder:
+                # Corrupt cached inner client transport right before client validates response & enters rollback
+                holder["repo"].client._get_client()._transport = other_t  # type: ignore[attr-defined]
+
+        pin_t = MockHranaFaultTransport(pin_conn, on_request_callback=_swap_after_begin)
+        pin_repo = TursoStateRepository.create_synthetic_v7_fixture(
+            "https://pinned-noval.test", "synth", transport=pin_t, init_mode="none"
+        )
+        holder["repo"] = pin_repo
+        with self.assertRaises(TursoAmbiguousTransactionError):
+            pin_repo.client.execute_transaction([("INSERT INTO nonexistent_table VALUES (1)", [])])
+        self.assertEqual(other_t.request_count, 0)
+        pin_repo.client._get_client()._transport = pin_t  # type: ignore[attr-defined]
+        with self.assertRaises(TursoAmbiguousTransactionError):
+            pin_repo.acquire_run_lock("W1", 15)
+
+        # 7. Positive control: valid fresh v6 -> v7 upgrade over Review #2 strict pipeline succeeds cleanly
+        pos_conn = sqlite3.connect(":memory:")
+        self.addCleanup(pos_conn.close)
+        pos_t = MockHranaFaultTransport(pos_conn)
+        pos_repo = TursoStateRepository.create_synthetic_v7_fixture(
+            "https://positive-control.test", "synth", transport=pos_t, init_mode="v6"
+        )
+        res = pos_repo.upgrade_v6_to_application_v7_synthetic()
+        self.assertEqual(res["status"], "UPGRADED_V6_TO_V7")
+        self.assertEqual(pos_repo.inspect_schema_readonly_synthetic().state, SchemaProfileState.EXACT_APPLICATION_V7)
 
 
 if __name__ == "__main__":

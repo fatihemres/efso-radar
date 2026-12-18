@@ -78,6 +78,13 @@ _SYNTHETIC_TURSO_ALLOWED_EXACT_HOSTS = frozenset({"localhost", "127.0.0.1", "::1
 # so fresh TursoStateRepository wrapper reconstruction cannot bypass UNKNOWN halt state.
 _HALTED_SYNTHETIC_TRANSPORTS: weakref.WeakSet[httpx.BaseTransport] = weakref.WeakSet()
 
+_EXPECTED_SQLITE_MASTER_COLS: tuple[str, ...] = ("type", "name", "tbl_name", "sql")
+_EXPECTED_SCHEMA_MIGRATIONS_COLS: tuple[str, ...] = ("version", "applied_at", "description")
+_EXPECTED_TABLE_XINFO_COLS: tuple[str, ...] = ("cid", "name", "type", "notnull", "dflt_value", "pk", "hidden")
+_EXPECTED_INDEX_LIST_COLS: tuple[str, ...] = ("seq", "name", "unique", "origin", "partial")
+_EXPECTED_FOREIGN_KEY_LIST_COLS: tuple[str, ...] = ("id", "seq", "table", "from", "to", "on_update", "on_delete", "match")
+_EXPECTED_INDEX_XINFO_COLS: tuple[str, ...] = ("seqno", "cid", "name", "desc", "coll", "key")
+
 
 def _validate_synthetic_turso_target(
     database_url: str,
@@ -427,6 +434,22 @@ class TursoStateRepository(StateRepository):
             )
         return repo
 
+    @staticmethod
+    def _assert_metadata_query_cols(
+        res: TursoQueryResult,
+        expected_cols: tuple[str, ...],
+        query_label: str,
+        *,
+        in_tx: bool,
+    ) -> None:
+        """Fail closed if a metadata query returns missing or mismatched column descriptors (even on 0 rows)."""
+        actual = tuple(c.lower() for c in res.cols)
+        if actual != expected_cols:
+            msg = f"Unexpected column descriptors for {query_label}: expected {expected_cols}, got {actual}."
+            if in_tx:
+                raise TursoAmbiguousTransactionError(f"Ambiguous transaction outcome (UNKNOWN): {msg}")
+            raise TursoClientError(msg)
+
     def _collect_synthetic_schema_metadata(
         self,
     ) -> tuple[
@@ -440,12 +463,18 @@ class TursoStateRepository(StateRepository):
     ]:
         """Collect schema metadata via read-only SELECT/PRAGMA queries over pinned MockTransport."""
         self._assert_pinned_synthetic_transport()
-        master_rows = self.client.execute(
+        master_res = self.client.execute(
             "SELECT type, name, tbl_name, sql FROM main.sqlite_master ORDER BY type, name, tbl_name"
-        ).fetchall()
-        temp_rows = self.client.execute(
+        )
+        self._assert_metadata_query_cols(master_res, _EXPECTED_SQLITE_MASTER_COLS, "main.sqlite_master", in_tx=False)
+        master_rows = master_res.fetchall()
+
+        temp_res = self.client.execute(
             "SELECT type, name, tbl_name, sql FROM temp.sqlite_master ORDER BY type, name, tbl_name"
-        ).fetchall()
+        )
+        self._assert_metadata_query_cols(temp_res, _EXPECTED_SQLITE_MASTER_COLS, "temp.sqlite_master", in_tx=False)
+        temp_rows = temp_res.fetchall()
+
         table_xinfo_map: dict[str, list[dict[str, Any]]] = {}
         index_list_map: dict[str, list[dict[str, Any]]] = {}
         index_xinfo_map: dict[str, list[dict[str, Any]]] = {}
@@ -457,19 +486,32 @@ class TursoStateRepository(StateRepository):
             if str(r.get("type") or "").lower() == "table" and not str(r.get("name") or "").startswith("sqlite_")
         ]
         for tbl in table_names:
-            table_xinfo_map[tbl] = self.client.execute(f"PRAGMA main.table_xinfo({tbl})").fetchall()
-            idx_rows = self.client.execute(f"PRAGMA main.index_list({tbl})").fetchall()
+            tx_res = self.client.execute(f"PRAGMA main.table_xinfo({tbl})")
+            self._assert_metadata_query_cols(tx_res, _EXPECTED_TABLE_XINFO_COLS, f"PRAGMA main.table_xinfo({tbl})", in_tx=False)
+            table_xinfo_map[tbl] = tx_res.fetchall()
+
+            idx_list_res = self.client.execute(f"PRAGMA main.index_list({tbl})")
+            self._assert_metadata_query_cols(idx_list_res, _EXPECTED_INDEX_LIST_COLS, f"PRAGMA main.index_list({tbl})", in_tx=False)
+            idx_rows = idx_list_res.fetchall()
             index_list_map[tbl] = idx_rows
-            fk_list_map[tbl] = self.client.execute(f"PRAGMA main.foreign_key_list({tbl})").fetchall()
+
+            fk_res = self.client.execute(f"PRAGMA main.foreign_key_list({tbl})")
+            self._assert_metadata_query_cols(fk_res, _EXPECTED_FOREIGN_KEY_LIST_COLS, f"PRAGMA main.foreign_key_list({tbl})", in_tx=False)
+            fk_list_map[tbl] = fk_res.fetchall()
+
             for idx_row in idx_rows:
                 idx_name = str(idx_row["name"])
-                index_xinfo_map[idx_name] = self.client.execute(f"PRAGMA main.index_xinfo({idx_name})").fetchall()
+                ix_res = self.client.execute(f"PRAGMA main.index_xinfo({idx_name})")
+                self._assert_metadata_query_cols(ix_res, _EXPECTED_INDEX_XINFO_COLS, f"PRAGMA main.index_xinfo({idx_name})", in_tx=False)
+                index_xinfo_map[idx_name] = ix_res.fetchall()
 
         migration_rows: Optional[list[dict[str, Any]]] = None
         if "schema_migrations" in table_names:
-            migration_rows = self.client.execute(
+            mig_res = self.client.execute(
                 "SELECT version, applied_at, description FROM main.schema_migrations ORDER BY version ASC"
-            ).fetchall()
+            )
+            self._assert_metadata_query_cols(mig_res, _EXPECTED_SCHEMA_MIGRATIONS_COLS, "main.schema_migrations", in_tx=False)
+            migration_rows = mig_res.fetchall()
 
         return (
             master_rows,
@@ -521,8 +563,9 @@ class TursoStateRepository(StateRepository):
             queries.append((f"PRAGMA main.index_xinfo({idx_name})", []))
         return queries
 
-    @staticmethod
+    @classmethod
     def _parse_in_tx_v7_metadata(
+        cls,
         results: list[TursoQueryResult],
         start_idx: int,
         expected_v7_tables: list[str],
@@ -537,8 +580,10 @@ class TursoStateRepository(StateRepository):
         dict[str, list[dict[str, Any]]],
     ]:
         cursor = start_idx
+        cls._assert_metadata_query_cols(results[cursor], _EXPECTED_SQLITE_MASTER_COLS, "in-tx main.sqlite_master", in_tx=True)
         master_rows = results[cursor].fetchall()
         cursor += 1
+        cls._assert_metadata_query_cols(results[cursor], _EXPECTED_SQLITE_MASTER_COLS, "in-tx temp.sqlite_master", in_tx=True)
         temp_rows = results[cursor].fetchall()
         cursor += 1
 
@@ -546,15 +591,19 @@ class TursoStateRepository(StateRepository):
         index_list_map: dict[str, list[dict[str, Any]]] = {}
         fk_list_map: dict[str, list[dict[str, Any]]] = {}
         for tbl in expected_v7_tables:
+            cls._assert_metadata_query_cols(results[cursor], _EXPECTED_TABLE_XINFO_COLS, f"in-tx PRAGMA main.table_xinfo({tbl})", in_tx=True)
             table_xinfo_map[tbl] = results[cursor].fetchall()
             cursor += 1
+            cls._assert_metadata_query_cols(results[cursor], _EXPECTED_INDEX_LIST_COLS, f"in-tx PRAGMA main.index_list({tbl})", in_tx=True)
             index_list_map[tbl] = results[cursor].fetchall()
             cursor += 1
+            cls._assert_metadata_query_cols(results[cursor], _EXPECTED_FOREIGN_KEY_LIST_COLS, f"in-tx PRAGMA main.foreign_key_list({tbl})", in_tx=True)
             fk_list_map[tbl] = results[cursor].fetchall()
             cursor += 1
 
         index_xinfo_map: dict[str, list[dict[str, Any]]] = {}
         for idx_name in expected_v7_indexes:
+            cls._assert_metadata_query_cols(results[cursor], _EXPECTED_INDEX_XINFO_COLS, f"in-tx PRAGMA main.index_xinfo({idx_name})", in_tx=True)
             index_xinfo_map[idx_name] = results[cursor].fetchall()
             cursor += 1
 
@@ -637,6 +686,12 @@ class TursoStateRepository(StateRepository):
         def _stage1_validate(stage1_results: list[TursoQueryResult]) -> list[tuple[str, list[Any]]]:
             captured_stage1.clear()
             captured_stage1.extend(stage1_results)
+            self._assert_metadata_query_cols(
+                stage1_results[0], _EXPECTED_SQLITE_MASTER_COLS, "Stage 1 main.sqlite_master", in_tx=True
+            )
+            self._assert_metadata_query_cols(
+                stage1_results[1], _EXPECTED_SQLITE_MASTER_COLS, "Stage 1 temp.sqlite_master", in_tx=True
+            )
             if stage1_results[0].fetchall() or stage1_results[1].fetchall():
                 raise SchemaMigrationError(
                     "In-transaction fence aborted Application v7 init: database was modified concurrently before BEGIN."
@@ -671,12 +726,19 @@ class TursoStateRepository(StateRepository):
                     f"Pre-COMMIT v7 structural validation failed ({t_cnt}/{c_cnt}/{i_cnt}): {'; '.join(reasons)}"
                 )
 
-            if stage2_results[idx_marker_insert].affected_row_count != 1:
-                raise SchemaMigrationError(
-                    f"Unexpected affected_row_count={stage2_results[idx_marker_insert].affected_row_count} "
+            marker_affected = stage2_results[idx_marker_insert].affected_row_count
+            if type(marker_affected) is not int or marker_affected != 1:
+                raise TursoAmbiguousTransactionError(
+                    f"Ambiguous transaction outcome (UNKNOWN): unexpected affected_row_count={marker_affected!r} "
                     "recording schema version 7."
                 )
 
+            self._assert_metadata_query_cols(
+                stage2_results[idx_marker_select],
+                _EXPECTED_SCHEMA_MIGRATIONS_COLS,
+                "Stage 2 post-init schema_migrations",
+                in_tx=True,
+            )
             post_cls = classify_observed_schema(
                 master_rows=master_rows,
                 table_xinfo_map=table_xinfo_map,
@@ -808,6 +870,12 @@ class TursoStateRepository(StateRepository):
                 expected_v6_tables,
                 expected_v6_indexes,
             )
+            self._assert_metadata_query_cols(
+                stage1_results[idx_pre_migrations],
+                _EXPECTED_SCHEMA_MIGRATIONS_COLS,
+                "Stage 1 schema_migrations",
+                in_tx=True,
+            )
             pre_cls = classify_observed_schema(
                 master_rows=pre_master,
                 table_xinfo_map=pre_xinfo,
@@ -852,12 +920,19 @@ class TursoStateRepository(StateRepository):
                     f"Pre-COMMIT v7 structural validation failed ({t_cnt}/{c_cnt}/{i_cnt}): {'; '.join(reasons)}"
                 )
 
-            if stage2_results[idx_marker_insert].affected_row_count != 1:
-                raise SchemaMigrationError(
-                    f"Unexpected affected_row_count={stage2_results[idx_marker_insert].affected_row_count} "
+            marker_affected = stage2_results[idx_marker_insert].affected_row_count
+            if type(marker_affected) is not int or marker_affected != 1:
+                raise TursoAmbiguousTransactionError(
+                    f"Ambiguous transaction outcome (UNKNOWN): unexpected affected_row_count={marker_affected!r} "
                     "recording schema version 7."
                 )
 
+            self._assert_metadata_query_cols(
+                stage2_results[idx_marker_select],
+                _EXPECTED_SCHEMA_MIGRATIONS_COLS,
+                "Stage 2 post-init schema_migrations",
+                in_tx=True,
+            )
             post_cls = classify_observed_schema(
                 master_rows=post_master,
                 table_xinfo_map=post_xinfo,

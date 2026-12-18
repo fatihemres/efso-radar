@@ -83,12 +83,24 @@ class SyntheticFixtureOwnership:
     _token: object
 
 
-def _reject_lexical_or_symlink_target_before_io(
-    db_path: Path,
-    *,
-    check_adjacent_ledgers: bool = True,
-) -> Path:
-    """Validate synthetic fixture path lexically and for symlinks/aliases BEFORE any mkdir or I/O."""
+def _build_readonly_sqlite_uri(resolved: Path) -> str:
+    """Build a percent-encoded read-only SQLite file URI from a verified absolute path."""
+    if not resolved.is_absolute():
+        raise DeliveryStateError(f"Read-only SQLite URI requires an absolute path: '{resolved}'.")
+    return f"{resolved.as_uri()}?mode=ro"
+
+
+def _is_strict_lexical_subpath(child: Path, parent: Path) -> bool:
+    """Return True if normalized child path is strictly below parent path lexically."""
+    child_norm = Path(os.path.normcase(os.path.normpath(str(child))))
+    parent_norm = Path(os.path.normcase(os.path.normpath(str(parent))))
+    if child_norm == parent_norm:
+        return False
+    return child_norm.is_relative_to(parent_norm)
+
+
+def _reject_lexical_unsafe_target(db_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Perform purely lexical target validation BEFORE any resolve, islink, stat, lstat, or mkdir."""
     raw_str = str(db_path or "").strip()
     if not raw_str or raw_str == ":memory:":
         raise DeliveryStateError("Synthetic test fixture requires a concrete temporary filesystem path.")
@@ -97,48 +109,77 @@ def _reject_lexical_or_symlink_target_before_io(
     repo_root = Path(__file__).resolve().parent.parent.parent.parent
     op_data_dir = (repo_root / "data").resolve()
 
-    # 1. Lexical checks BEFORE any resolve/stat/mkdir on target
     lower_parts = [p.lower() for p in candidate.parts]
     if "data" in lower_parts and (lower_parts[-1] == "radar.db" or "efso" in raw_str.lower()):
         raise DeliveryStateError(
             f"Synthetic test fixture path lexically targets restricted operational data path: '{candidate}'."
         )
+
     if not candidate.is_absolute():
-        # Check relative lexical normalization without resolving symlinks
         lexical_abs = Path(os.path.normpath(os.path.join(os.getcwd(), raw_str)))
-        if lexical_abs == op_data_dir or str(lexical_abs).lower().startswith(str(op_data_dir).lower() + os.sep):
-            raise DeliveryStateError(
-                f"Synthetic test fixture cannot lexically target repository data directory: '{candidate}'."
-            )
     else:
         lexical_abs = Path(os.path.normpath(str(candidate)))
-        if lexical_abs == op_data_dir or str(lexical_abs).lower().startswith(str(op_data_dir).lower() + os.sep):
-            raise DeliveryStateError(
-                f"Synthetic test fixture cannot lexically target repository data directory: '{candidate}'."
-            )
 
-    # 2. Check target and all ancestors for symlinks / link aliases before touching target
-    raw_temp = Path(tempfile.gettempdir())
+    if os.path.normcase(str(lexical_abs)) == os.path.normcase(str(op_data_dir)) or _is_strict_lexical_subpath(
+        lexical_abs, op_data_dir
+    ):
+        raise DeliveryStateError(
+            f"Synthetic test fixture cannot lexically target repository data directory: '{candidate}'."
+        )
+    if lexical_abs.name.lower() == "radar.db" and lexical_abs.parent.name.lower() == "data":
+        raise DeliveryStateError(
+            f"Synthetic test fixture cannot target operational database: '{candidate}'."
+        )
+
+    raw_temp = Path(os.path.normpath(tempfile.gettempdir()))
     system_temp = raw_temp.resolve()
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    for ancestor in (candidate, *candidate.parents):
-        if os.path.islink(str(ancestor)):
-            raise DeliveryStateError(
-                f"Synthetic test fixture path contains symlink/alias component '{ancestor}': '{candidate}'."
-            )
-        if ancestor == raw_temp or ancestor == system_temp:
-            break
-        if reparse_flag:
-            try:
-                anc_st = os.lstat(str(ancestor))
-            except FileNotFoundError:
-                anc_st = None
-            if anc_st is not None and bool(getattr(anc_st, "st_file_attributes", 0) & reparse_flag):
-                raise DeliveryStateError(
-                    f"Synthetic test fixture path contains reparse-point/junction component '{ancestor}': '{candidate}'."
-                )
+    under_raw = _is_strict_lexical_subpath(lexical_abs, raw_temp)
+    under_sys = _is_strict_lexical_subpath(lexical_abs, system_temp)
+    if not (under_raw or under_sys):
+        raise DeliveryStateError(
+            f"Synthetic test fixture path '{lexical_abs}' must reside strictly within temporary directory '{system_temp}'."
+        )
 
-    resolved = candidate.resolve(strict=False)
+    matched_temp_root = raw_temp if under_raw else system_temp
+    return lexical_abs, matched_temp_root, system_temp, op_data_dir
+
+
+def _reject_lexical_or_symlink_target_before_io(
+    db_path: Path,
+    *,
+    check_adjacent_ledgers: bool = True,
+) -> Path:
+    """Validate synthetic fixture path lexically and for symlinks/aliases BEFORE any mkdir or I/O."""
+    lexical_abs, matched_temp_root, system_temp, op_data_dir = _reject_lexical_unsafe_target(db_path)
+
+    # Walk top-down strictly below matched_temp_root before calling resolve() on the target path
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    base_len = len(matched_temp_root.parts)
+    cur = Path(*lexical_abs.parts[:base_len])
+    missing_seen = False
+    for part in lexical_abs.parts[base_len:]:
+        cur = cur / part
+        if os.path.islink(str(cur)):
+            raise DeliveryStateError(
+                f"Synthetic test fixture path contains symlink/alias component '{cur}': '{lexical_abs}'."
+            )
+        if not missing_seen:
+            try:
+                cur_st = os.lstat(str(cur))
+            except FileNotFoundError:
+                cur_st = None
+                missing_seen = True
+            if cur_st is not None:
+                if stat.S_ISLNK(cur_st.st_mode):
+                    raise DeliveryStateError(
+                        f"Synthetic test fixture path contains symlink/alias component '{cur}': '{lexical_abs}'."
+                    )
+                if reparse_flag and bool(getattr(cur_st, "st_file_attributes", 0) & reparse_flag):
+                    raise DeliveryStateError(
+                        f"Synthetic test fixture path contains reparse-point/junction component '{cur}': '{lexical_abs}'."
+                    )
+
+    resolved = lexical_abs.resolve(strict=False)
     if resolved == op_data_dir or resolved.is_relative_to(op_data_dir):
         raise DeliveryStateError(
             f"Synthetic test fixture cannot reside within operational repository data directory: '{resolved}'."
@@ -148,31 +189,39 @@ def _reject_lexical_or_symlink_target_before_io(
             f"Synthetic test fixture cannot target operational database: '{resolved}'."
         )
 
-    # 3. Verify resolved path is strictly inside OS temporary storage (and not equal to tempdir itself)
+    # Verify resolved path is strictly inside OS temporary storage (and not equal to tempdir itself)
     if resolved == system_temp or not resolved.is_relative_to(system_temp):
         raise DeliveryStateError(
             f"Synthetic test fixture path '{resolved}' must reside strictly within temporary directory '{system_temp}'."
         )
 
-    # Reject reparse points on resolved path/ancestors below temp and verify hardlink-free target if present
-    for ancestor in (resolved, *resolved.parents):
-        if ancestor == system_temp:
-            break
-        if os.path.islink(str(ancestor)):
+    # Re-check resolved components top-down strictly below system_temp for symlink/reparse
+    sys_len = len(system_temp.parts)
+    res_cur = Path(*resolved.parts[:sys_len])
+    res_missing = False
+    for part in resolved.parts[sys_len:]:
+        res_cur = res_cur / part
+        if os.path.islink(str(res_cur)):
             raise DeliveryStateError(
-                f"Synthetic test fixture path contains symlink/alias component '{ancestor}': '{resolved}'."
+                f"Synthetic test fixture path contains symlink/alias component '{res_cur}': '{resolved}'."
             )
-        if reparse_flag:
+        if not res_missing:
             try:
-                res_st = os.lstat(str(ancestor))
+                res_st = os.lstat(str(res_cur))
             except FileNotFoundError:
                 res_st = None
-            if res_st is not None and bool(getattr(res_st, "st_file_attributes", 0) & reparse_flag):
-                raise DeliveryStateError(
-                    f"Synthetic test fixture path contains reparse-point/junction component '{ancestor}': '{resolved}'."
-                )
+                res_missing = True
+            if res_st is not None:
+                if stat.S_ISLNK(res_st.st_mode):
+                    raise DeliveryStateError(
+                        f"Synthetic test fixture path contains symlink/alias component '{res_cur}': '{resolved}'."
+                    )
+                if reparse_flag and bool(getattr(res_st, "st_file_attributes", 0) & reparse_flag):
+                    raise DeliveryStateError(
+                        f"Synthetic test fixture path contains reparse-point/junction component '{res_cur}': '{resolved}'."
+                    )
 
-    # 4. At creation time, refuse pre-existing operational ledgers adjacent to target
+    # At creation time, refuse pre-existing operational ledgers adjacent to target
     if check_adjacent_ledgers and (
         (resolved.parent / "telegram_digest_delivery_ledger.json").exists()
         or (resolved.parent / "experiment_budget_ledger.json").exists()
@@ -318,6 +367,9 @@ class SqliteStateRepository(StateRepository):
         if not isinstance(ownership, SyntheticFixtureOwnership) or ownership._token is not _FIXTURE_OWNERSHIP_TOKEN:
             raise DeliveryStateError("Cannot reopen fixture without verified synthetic ownership token.")
 
+        lexical_abs, _, _, _ = _reject_lexical_unsafe_target(ownership.db_path)
+        if os.path.normcase(str(lexical_abs)) != os.path.normcase(str(ownership.resolved_path)):
+            raise DeliveryStateError("Synthetic fixture path identity mismatch on reopen.")
         resolved = _reject_lexical_or_symlink_target_before_io(
             ownership.db_path, check_adjacent_ledgers=False
         )
@@ -332,7 +384,7 @@ class SqliteStateRepository(StateRepository):
         if (st.st_dev, st.st_ino) != ownership.dev_ino:
             raise DeliveryStateError("Synthetic fixture file identity (dev/inode) changed on reopen.")
 
-        uri = f"file:{resolved.as_posix()}?mode=ro"
+        uri = _build_readonly_sqlite_uri(resolved)
         with closing(sqlite3.connect(uri, uri=True, timeout=15.0)) as ro_conn:
             ro_conn.row_factory = sqlite3.Row
             ro_conn.execute("PRAGMA query_only = ON;")
@@ -357,6 +409,9 @@ class SqliteStateRepository(StateRepository):
             raise DeliveryStateError(
                 "Operation restricted to explicitly owned synthetic fixtures created via create_owned_synthetic_fixture()."
             )
+        lexical_abs, _, _, _ = _reject_lexical_unsafe_target(self.db_path)
+        if os.path.normcase(str(lexical_abs)) != os.path.normcase(str(self._owned_resolved_path)):
+            raise DeliveryStateError("Synthetic fixture path identity mismatch.")
         resolved = _reject_lexical_or_symlink_target_before_io(
             self.db_path, check_adjacent_ledgers=False
         )
@@ -385,19 +440,34 @@ class SqliteStateRepository(StateRepository):
           performed only on explicitly owned synthetic fixtures in temporary storage.
         """
         if getattr(self, "_is_owned_synthetic_fixture", False):
-            # Re-verify unaliased ownership before touching SQLite on close; skip cleanly if already unlinked.
+            # Validate lexical safety and exact owned path identity BEFORE any lstat/resolve/connect.
+            if self._owned_resolved_path is None or self._owned_dev_ino is None:
+                raise DeliveryStateError(
+                    "Operation restricted to explicitly owned synthetic fixtures created via create_owned_synthetic_fixture()."
+                )
+            lexical_abs, _, _, _ = _reject_lexical_unsafe_target(self.db_path)
+            if os.path.normcase(str(lexical_abs)) != os.path.normcase(str(self._owned_resolved_path)):
+                raise DeliveryStateError("Synthetic fixture path identity mismatch.")
+            resolved = _reject_lexical_or_symlink_target_before_io(
+                self.db_path, check_adjacent_ledgers=False
+            )
+            if resolved != self._owned_resolved_path:
+                raise DeliveryStateError("Synthetic fixture path identity mismatch.")
             try:
-                os.lstat(str(self.db_path))
-                target_exists = True
+                st = os.lstat(str(resolved))
             except FileNotFoundError:
-                target_exists = False
-            if target_exists:
-                resolved = self._assert_owned_synthetic_fixture()
-                try:
-                    with closing(sqlite3.connect(resolved, timeout=5.0)) as conn:
-                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-                except Exception as exc:
-                    logger.debug("Synthetic fixture WAL checkpoint on close: %s", exc)
+                return
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise DeliveryStateError(
+                    f"Owned synthetic fixture has invalid file link/type (nlink={st.st_nlink}): '{resolved}'."
+                )
+            if (st.st_dev, st.st_ino) != self._owned_dev_ino:
+                raise DeliveryStateError("Synthetic fixture file identity changed (cannot adopt replaced file).")
+            try:
+                with closing(sqlite3.connect(resolved, timeout=5.0)) as conn:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except Exception as exc:
+                logger.debug("Synthetic fixture WAL checkpoint on close: %s", exc)
 
     def __enter__(self) -> SqliteStateRepository:
         return self
@@ -732,7 +802,7 @@ class SqliteStateRepository(StateRepository):
     def inspect_schema_readonly(self) -> SchemaInspectionResult:
         """Inspect and classify an owned synthetic SQLite fixture using strictly read-only mode."""
         resolved = self._assert_owned_synthetic_fixture()
-        uri = f"file:{resolved.as_posix()}?mode=ro"
+        uri = _build_readonly_sqlite_uri(resolved)
         with closing(sqlite3.connect(uri, uri=True, timeout=15.0)) as ro_conn:
             ro_conn.row_factory = sqlite3.Row
             ro_conn.execute("PRAGMA query_only = ON;")
